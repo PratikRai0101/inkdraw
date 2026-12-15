@@ -1,0 +1,459 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		21A76CB4BBCAD6541C5C81D2 /* MetalCanvasRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DA8DFD5F49B5B262478BF21 /* MetalCanvasRenderer.swift */; };
+		245721066B70B020504D030B /* PenQuickSlotsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A958CDFB76E3C58D0BC3848D /* PenQuickSlotsView.swift */; };
+		4379F76FFB6DF3695E3E4187 /* Shaders.metal in Sources */ = {isa = PBXBuildFile; fileRef = 37A0BBF508D254813286BC75 /* Shaders.metal */; };
+		4A42E3545454FB2140DE1673 /* InkCore in Frameworks */ = {isa = PBXBuildFile; productRef = A3DFC25CB01CB9212B107319 /* InkCore */; };
+		5F44CC407795CB5E50E6E8E9 /* CommittedLayerCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BFDF12726582BD97986DEA3 /* CommittedLayerCache.swift */; };
+		60D4906F4268B1D6638231ED /* InkDrawApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F8DC38EB7014D7F2A265EF2 /* InkDrawApp.swift */; };
+		7B5B282E887B2EBFA0F1D111 /* StrokeTessellator.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7C27FEF148DD2121673643D /* StrokeTessellator.swift */; };
+		A7FE843D14B3D8C317AF23C8 /* MonochromeTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF361E3F36B22EA48B36B191 /* MonochromeTheme.swift */; };
+		D3189C5A924CA108E39F6E78 /* InkCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34A2DC51F32BA2016157F442 /* InkCanvasView.swift */; };
+		F1E3E99B15B306A3910AEADE /* FloatingDockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B4E16062B6FF13C7231F986 /* FloatingDockView.swift */; };
+		F49BBA13AF81561DC4D83DA5 /* CanvasViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 860B12E1220A49345B673918 /* CanvasViewModel.swift */; };
+		FE68243C7CD4F7FE2F4738BF /* WorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6157BAA2E751538A9D790AD9 /* WorkspaceView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		1C222140FB55FC28D4BF4200 /* InkCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = InkCore; path = Packages/InkCore; sourceTree = SOURCE_ROOT; };
+		34A2DC51F32BA2016157F442 /* InkCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InkCanvasView.swift; sourceTree = "<group>"; };
+		37A0BBF508D254813286BC75 /* Shaders.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = Shaders.metal; sourceTree = "<group>"; };
+		6157BAA2E751538A9D790AD9 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
+		6A2DFC6922D169D5F88310E7 /* InkDraw.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = InkDraw.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		6B4E16062B6FF13C7231F986 /* FloatingDockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloatingDockView.swift; sourceTree = "<group>"; };
+		6BFDF12726582BD97986DEA3 /* CommittedLayerCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommittedLayerCache.swift; sourceTree = "<group>"; };
+		6F8DC38EB7014D7F2A265EF2 /* InkDrawApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InkDrawApp.swift; sourceTree = "<group>"; };
+		860B12E1220A49345B673918 /* CanvasViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CanvasViewModel.swift; sourceTree = "<group>"; };
+		8DA8DFD5F49B5B262478BF21 /* MetalCanvasRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalCanvasRenderer.swift; sourceTree = "<group>"; };
+		A958CDFB76E3C58D0BC3848D /* PenQuickSlotsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PenQuickSlotsView.swift; sourceTree = "<group>"; };
+		D7C27FEF148DD2121673643D /* StrokeTessellator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StrokeTessellator.swift; sourceTree = "<group>"; };
+		FF361E3F36B22EA48B36B191 /* MonochromeTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonochromeTheme.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		6FF562BADD6B3F0C0E5A849A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4A42E3545454FB2140DE1673 /* InkCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		0FB526A7AA52A78FB5FDE0B6 /* Input */ = {
+			isa = PBXGroup;
+			children = (
+				34A2DC51F32BA2016157F442 /* InkCanvasView.swift */,
+			);
+			path = Input;
+			sourceTree = "<group>";
+		};
+		26779427499DB223E859FED8 /* Workspace */ = {
+			isa = PBXGroup;
+			children = (
+				860B12E1220A49345B673918 /* CanvasViewModel.swift */,
+				6B4E16062B6FF13C7231F986 /* FloatingDockView.swift */,
+				A958CDFB76E3C58D0BC3848D /* PenQuickSlotsView.swift */,
+				6157BAA2E751538A9D790AD9 /* WorkspaceView.swift */,
+			);
+			path = Workspace;
+			sourceTree = "<group>";
+		};
+		4C75054B890129A4E006CCDA /* App */ = {
+			isa = PBXGroup;
+			children = (
+				6F8DC38EB7014D7F2A265EF2 /* InkDrawApp.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		6A38E4CB97BCF9DB16BBD2C0 = {
+			isa = PBXGroup;
+			children = (
+				7B81FA837D4459246C3FECFD /* App */,
+				C4C2A5421BBF9721AA5B7415 /* Packages */,
+				7E1DAA35C2FB5E7E2A253F91 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		6D2291DCA03EA15D93F6FE94 /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				26779427499DB223E859FED8 /* Workspace */,
+			);
+			path = UI;
+			sourceTree = "<group>";
+		};
+		7B81FA837D4459246C3FECFD /* App */ = {
+			isa = PBXGroup;
+			children = (
+				AB65E6194FDABC7327EA9B2A /* Sources */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		7E1DAA35C2FB5E7E2A253F91 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				6A2DFC6922D169D5F88310E7 /* InkDraw.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		9FAA6F4C3EE189ACC8A99455 /* Metal */ = {
+			isa = PBXGroup;
+			children = (
+				6BFDF12726582BD97986DEA3 /* CommittedLayerCache.swift */,
+				8DA8DFD5F49B5B262478BF21 /* MetalCanvasRenderer.swift */,
+				37A0BBF508D254813286BC75 /* Shaders.metal */,
+				D7C27FEF148DD2121673643D /* StrokeTessellator.swift */,
+			);
+			path = Metal;
+			sourceTree = "<group>";
+		};
+		AB65E6194FDABC7327EA9B2A /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				4C75054B890129A4E006CCDA /* App */,
+				D453BED6469E6305664070BC /* Engine */,
+				F0AEBF4F08BF93273109FB59 /* Theme */,
+				6D2291DCA03EA15D93F6FE94 /* UI */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		C4C2A5421BBF9721AA5B7415 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				1C222140FB55FC28D4BF4200 /* InkCore */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
+		D453BED6469E6305664070BC /* Engine */ = {
+			isa = PBXGroup;
+			children = (
+				0FB526A7AA52A78FB5FDE0B6 /* Input */,
+				9FAA6F4C3EE189ACC8A99455 /* Metal */,
+			);
+			path = Engine;
+			sourceTree = "<group>";
+		};
+		F0AEBF4F08BF93273109FB59 /* Theme */ = {
+			isa = PBXGroup;
+			children = (
+				FF361E3F36B22EA48B36B191 /* MonochromeTheme.swift */,
+			);
+			path = Theme;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		C803AC3315C82A42D5921C64 /* InkDraw */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F6D882531A9A977A3B9F7BAF /* Build configuration list for PBXNativeTarget "InkDraw" */;
+			buildPhases = (
+				28129CFA4166B97BB6E1E1A7 /* Sources */,
+				6FF562BADD6B3F0C0E5A849A /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = InkDraw;
+			packageProductDependencies = (
+				A3DFC25CB01CB9212B107319 /* InkCore */,
+			);
+			productName = InkDraw;
+			productReference = 6A2DFC6922D169D5F88310E7 /* InkDraw.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		764FA3204A581C7DC0BAAA63 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					C803AC3315C82A42D5921C64 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 638280B65BDF24DBD1AF119D /* Build configuration list for PBXProject "InkDraw" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 6A38E4CB97BCF9DB16BBD2C0;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				31493CACC206AC9E2BB2A7F3 /* XCLocalSwiftPackageReference "Packages/InkCore" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 7E1DAA35C2FB5E7E2A253F91 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C803AC3315C82A42D5921C64 /* InkDraw */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		28129CFA4166B97BB6E1E1A7 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F49BBA13AF81561DC4D83DA5 /* CanvasViewModel.swift in Sources */,
+				5F44CC407795CB5E50E6E8E9 /* CommittedLayerCache.swift in Sources */,
+				F1E3E99B15B306A3910AEADE /* FloatingDockView.swift in Sources */,
+				D3189C5A924CA108E39F6E78 /* InkCanvasView.swift in Sources */,
+				60D4906F4268B1D6638231ED /* InkDrawApp.swift in Sources */,
+				21A76CB4BBCAD6541C5C81D2 /* MetalCanvasRenderer.swift in Sources */,
+				A7FE843D14B3D8C317AF23C8 /* MonochromeTheme.swift in Sources */,
+				245721066B70B020504D030B /* PenQuickSlotsView.swift in Sources */,
+				4379F76FFB6DF3695E3E4187 /* Shaders.metal in Sources */,
+				7B5B282E887B2EBFA0F1D111 /* StrokeTessellator.swift in Sources */,
+				FE68243C7CD4F7FE2F4738BF /* WorkspaceView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		3CE840FEC5D4CA781F554AB0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Release;
+		};
+		9F9A5161E6D352610630E777 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/InkDraw.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.inkdraw.app;
+				PRODUCT_NAME = InkDraw;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Debug;
+		};
+		E393184BF10B618B05FE387A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/InkDraw.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.inkdraw.app;
+				PRODUCT_NAME = InkDraw;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Release;
+		};
+		E74A44ACE0653CB27BCC414C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		638280B65BDF24DBD1AF119D /* Build configuration list for PBXProject "InkDraw" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E74A44ACE0653CB27BCC414C /* Debug */,
+				3CE840FEC5D4CA781F554AB0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F6D882531A9A977A3B9F7BAF /* Build configuration list for PBXNativeTarget "InkDraw" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9F9A5161E6D352610630E777 /* Debug */,
+				E393184BF10B618B05FE387A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		31493CACC206AC9E2BB2A7F3 /* XCLocalSwiftPackageReference "Packages/InkCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/InkCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A3DFC25CB01CB9212B107319 /* InkCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = InkCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 764FA3204A581C7DC0BAAA63 /* Project object */;
+}

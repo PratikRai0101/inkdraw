@@ -112,7 +112,7 @@ Open `InkDraw.xcodeproj` in Xcode, pick your signing team, and run on your iPad 
 ## Project status
 
 - [x] Domain model, glossary (`CONTEXT.md`), ADRs (`0001`–`0006`), and architecture blueprint
-- [ ] **Phase 1**: `InkCore`, 120Hz Hybrid Metal ink engine, Ballpoint/Fountain/Brush/Highlighter, Stroke & Precision Erasers, Smart Pencil-First routing, adaptive floating dock
+- [x] **Phase 1**: `InkCore`, 120Hz Hybrid Metal ink engine, Ballpoint/Fountain/Brush/Highlighter, Stroke & Precision Erasers, Smart Pencil-First routing, adaptive floating dock
 - [ ] **Phase 2**: `RoughSwift` deterministic PRNG, lossless `.excalidraw` v2 codec, shapes/bound text/magnetic arrows, Dark Mode shader, M2 Hover, draw-and-hold snapping, PNG/SVG export
 - [ ] **Phase 3**: `.inkbook` directory packages, interactive PDF layer, folder-backed Library & iCloud/mounted Locations, multi-window shared Document Store, Vision OCR + FTS5 search, Snippets, keyboard/trackpad shortcuts
 
