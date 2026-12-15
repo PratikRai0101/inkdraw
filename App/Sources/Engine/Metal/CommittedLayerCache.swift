@@ -32,11 +32,33 @@ struct CompositeVertex {
     var padding: SIMD2<Float> = .zero
 }
 
+/// Matches `TexturedVertex` in Shaders.metal:
+/// `float4 color; float2 position; float2 uv;`
+struct TexturedVertex {
+    var color: SIMD4<Float>
+    var position: SIMD2<Float>
+    var uv: SIMD2<Float>
+}
+
+/// Ordered draw command for the committed ink texture pass. Vector geometry and
+/// textured Elements are interleaved in z-order.
+enum CommittedDrawCommand {
+    case ink(offset: Int, count: Int)
+    case textured(offset: Int, count: Int, texture: MTLTexture, filter: FilterUniforms)
+}
+
+struct CommittedSceneContent {
+    var highlighterVertices: [InkVertex]
+    var inkVertices: [InkVertex]
+    var texturedVertices: [TexturedVertex]
+    var commands: [CommittedDrawCommand]
+}
+
 /// Caches the committed scene in two offscreen textures: an under-ink
-/// Highlighter layer and an opaque Ink layer. When the camera is being actively
-/// panned/zoomed the renderer re-projects these textures immediately; on camera
-/// settle, element commit, or drawable resize the cache is marked dirty and
-/// re-rendered at the new camera.
+/// Highlighter layer and an opaque Ink layer. Colors are baked through the
+/// active dark-mode filter during the committed pass (text respects the filter;
+/// images explicitly disable it per ADR-0005), then both layers are composited
+/// without re-filtering so images stay uninverted.
 @MainActor
 final class CommittedLayerCache {
 
@@ -51,8 +73,10 @@ final class CommittedLayerCache {
 
     private var highlighterVertexBuffer: MTLBuffer?
     private var inkVertexBuffer: MTLBuffer?
+    private var texturedVertexBuffer: MTLBuffer?
     private var highlighterCapacity = 0
     private var inkCapacity = 0
+    private var texturedCapacity = 0
 
     init(device: MTLDevice) {
         self.device = device
@@ -62,7 +86,6 @@ final class CommittedLayerCache {
         cachedCamera != nil && highlighterTexture != nil && inkTexture != nil
     }
 
-    /// Marks the cached scene stale because Elements changed or the camera settled.
     func markNeedsRerender() {
         needsRerender = true
     }
@@ -73,8 +96,6 @@ final class CommittedLayerCache {
         cachedViewportSize = .zero
     }
 
-    /// Creates or resizes the two offscreen render targets for the given drawable
-    /// pixel dimensions. Returns false if allocation fails.
     @discardableResult
     func ensureTextures(pixelWidth: Int, pixelHeight: Int) -> Bool {
         let width = max(pixelWidth, 1)
@@ -113,16 +134,15 @@ final class CommittedLayerCache {
         return true
     }
 
-    /// Renders committed strokes into the under-ink highlighter texture and the
-    /// ink texture using the shared camera. The textures store canonical
-    /// (unfiltered) colors; dark-mode inversion happens at composite time.
+    /// Renders the committed scene into the highlighter and ink textures.
     func render(
         commandBuffer: MTLCommandBuffer,
-        highlighterVertices: [InkVertex],
-        inkVertices: [InkVertex],
+        content: CommittedSceneContent,
         camera: Camera2D,
         viewportPoints: CGSize,
-        inkPipeline: MTLRenderPipelineState
+        inkPipeline: MTLRenderPipelineState,
+        texturedPipeline: MTLRenderPipelineState,
+        filterUniforms: FilterUniforms
     ) {
         guard let highlighterTexture, let inkTexture else { return }
         let pixelWidth = highlighterTexture.width
@@ -133,36 +153,44 @@ final class CommittedLayerCache {
             viewportPoints: viewportPoints,
             pixelScale: pixelScale
         )
-        var filterUniforms = FilterUniforms.disabled
+        var inkFilter = filterUniforms
 
-        let highlighterBuffer = upload(
-            vertices: highlighterVertices,
+        let highlighterBuffer = uploadInk(
+            vertices: content.highlighterVertices,
             buffer: &highlighterVertexBuffer,
             capacity: &highlighterCapacity
         )
-        let inkBuffer = upload(
-            vertices: inkVertices,
+        let inkBuffer = uploadInk(
+            vertices: content.inkVertices,
             buffer: &inkVertexBuffer,
             capacity: &inkCapacity
         )
+        let texturedBuffer = uploadTextured(
+            vertices: content.texturedVertices,
+            buffer: &texturedVertexBuffer,
+            capacity: &texturedCapacity
+        )
 
-        encodeLayerPass(
+        encodeHighlighterPass(
             commandBuffer: commandBuffer,
             target: highlighterTexture,
             pipeline: inkPipeline,
             vertexBuffer: highlighterBuffer,
-            vertexCount: highlighterVertices.count,
+            vertexCount: content.highlighterVertices.count,
             cameraUniforms: &cameraUniforms,
-            filterUniforms: &filterUniforms
+            filterUniforms: &inkFilter
         )
-        encodeLayerPass(
+
+        encodeInkPass(
             commandBuffer: commandBuffer,
             target: inkTexture,
-            pipeline: inkPipeline,
-            vertexBuffer: inkBuffer,
-            vertexCount: inkVertices.count,
+            inkPipeline: inkPipeline,
+            texturedPipeline: texturedPipeline,
+            inkBuffer: inkBuffer,
+            texturedBuffer: texturedBuffer,
+            content: content,
             cameraUniforms: &cameraUniforms,
-            filterUniforms: &filterUniforms
+            filterUniforms: &inkFilter
         )
 
         cachedCamera = camera
@@ -170,30 +198,9 @@ final class CommittedLayerCache {
         needsRerender = false
     }
 
-    // MARK: - Private
+    // MARK: - Pass encoding
 
-    private func upload(
-        vertices: [InkVertex],
-        buffer: inout MTLBuffer?,
-        capacity: inout Int
-    ) -> MTLBuffer? {
-        guard !vertices.isEmpty else { return nil }
-        let stride = MemoryLayout<InkVertex>.stride
-        let byteCount = vertices.count * stride
-        if buffer == nil || capacity < byteCount {
-            let newCapacity = max(byteCount, 4096)
-            buffer = device.makeBuffer(length: newCapacity, options: .storageModeShared)
-            capacity = newCapacity
-        }
-        guard let metalBuffer = buffer else { return nil }
-        vertices.withUnsafeBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.baseAddress else { return }
-            memcpy(metalBuffer.contents(), baseAddress, byteCount)
-        }
-        return metalBuffer
-    }
-
-    private func encodeLayerPass(
+    private func encodeHighlighterPass(
         commandBuffer: MTLCommandBuffer,
         target: MTLTexture,
         pipeline: MTLRenderPipelineState,
@@ -238,5 +245,117 @@ final class CommittedLayerCache {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertexCount)
         }
         encoder.endEncoding()
+    }
+
+    private func encodeInkPass(
+        commandBuffer: MTLCommandBuffer,
+        target: MTLTexture,
+        inkPipeline: MTLRenderPipelineState,
+        texturedPipeline: MTLRenderPipelineState,
+        inkBuffer: MTLBuffer?,
+        texturedBuffer: MTLBuffer?,
+        content: CommittedSceneContent,
+        cameraUniforms: inout CameraUniforms,
+        filterUniforms: inout FilterUniforms
+    ) {
+        let descriptor = MTLRenderPassDescriptor()
+        let attachment = descriptor.colorAttachments[0]
+        attachment?.texture = target
+        attachment?.loadAction = .clear
+        attachment?.storeAction = .store
+        attachment?.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            return
+        }
+        encoder.setViewport(
+            MTLViewport(
+                originX: 0,
+                originY: 0,
+                width: Double(target.width),
+                height: Double(target.height),
+                znear: 0,
+                zfar: 1
+            )
+        )
+        encoder.setVertexBytes(
+            &cameraUniforms,
+            length: MemoryLayout<CameraUniforms>.stride,
+            index: 1
+        )
+
+        let inkStride = MemoryLayout<InkVertex>.stride
+        let texturedStride = MemoryLayout<TexturedVertex>.stride
+
+        for command in content.commands {
+            switch command {
+            case .ink(let offset, let count):
+                guard let inkBuffer, count > 0 else { continue }
+                encoder.setRenderPipelineState(inkPipeline)
+                encoder.setVertexBuffer(inkBuffer, offset: offset * inkStride, index: 0)
+                encoder.setFragmentBytes(
+                    &filterUniforms,
+                    length: MemoryLayout<FilterUniforms>.stride,
+                    index: 0
+                )
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: count)
+
+            case .textured(let offset, let count, let texture, let filter):
+                guard let texturedBuffer, count > 0 else { continue }
+                var filterCopy = filter
+                encoder.setRenderPipelineState(texturedPipeline)
+                encoder.setVertexBuffer(texturedBuffer, offset: offset * texturedStride, index: 0)
+                encoder.setFragmentTexture(texture, index: 0)
+                encoder.setFragmentBytes(
+                    &filterCopy,
+                    length: MemoryLayout<FilterUniforms>.stride,
+                    index: 0
+                )
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: count)
+            }
+        }
+        encoder.endEncoding()
+    }
+
+    // MARK: - Buffers
+
+    private func uploadInk(
+        vertices: [InkVertex],
+        buffer: inout MTLBuffer?,
+        capacity: inout Int
+    ) -> MTLBuffer? {
+        guard !vertices.isEmpty else { return nil }
+        let byteCount = vertices.count * MemoryLayout<InkVertex>.stride
+        if buffer == nil || capacity < byteCount {
+            let newCapacity = max(byteCount, 4096)
+            buffer = device.makeBuffer(length: newCapacity, options: .storageModeShared)
+            capacity = newCapacity
+        }
+        guard let metalBuffer = buffer else { return nil }
+        vertices.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            memcpy(metalBuffer.contents(), baseAddress, byteCount)
+        }
+        return metalBuffer
+    }
+
+    private func uploadTextured(
+        vertices: [TexturedVertex],
+        buffer: inout MTLBuffer?,
+        capacity: inout Int
+    ) -> MTLBuffer? {
+        guard !vertices.isEmpty else { return nil }
+        let byteCount = vertices.count * MemoryLayout<TexturedVertex>.stride
+        if buffer == nil || capacity < byteCount {
+            let newCapacity = max(byteCount, 2048)
+            buffer = device.makeBuffer(length: newCapacity, options: .storageModeShared)
+            capacity = newCapacity
+        }
+        guard let metalBuffer = buffer else { return nil }
+        vertices.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            memcpy(metalBuffer.contents(), baseAddress, byteCount)
+        }
+        return metalBuffer
     }
 }

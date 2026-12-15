@@ -4,7 +4,8 @@ import InkCore
 
 /// Contextual quick slots shown next to the dock: four favorite color dots,
 /// three stroke-width presets, and the pen-style switcher (Ballpoint, Fountain,
-/// Brush) when a Pen or Highlighter is active; eraser options when erasing.
+/// Brush) when a Pen or Highlighter is active; eraser options when erasing;
+/// color/width slots for Shape/Arrow tools; color slots for Text.
 struct PenQuickSlotsView: View {
     let viewModel: CanvasViewModel
 
@@ -12,42 +13,92 @@ struct PenQuickSlotsView: View {
 
     var body: some View {
         Group {
-            switch viewModel.activeTool {
-            case .pen, .highlighter:
-                penSlots
-            case .eraser:
-                eraserSlots
+            if showsSlots {
+                content
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        MonochromeTheme.pillBackground(
+                            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        )
+                    )
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-            MonochromeTheme.pillBackground(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-            )
-        )
         .animation(.snappy(duration: 0.22), value: viewModel.activeTool)
+    }
+
+    private var showsSlots: Bool {
+        switch viewModel.activeTool {
+        case .pen, .highlighter, .eraser, .shape, .arrow, .text:
+            return true
+        case .select, .lasso, .laser:
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch viewModel.activeTool {
+        case .pen, .highlighter:
+            penSlots
+        case .eraser:
+            eraserSlots
+        case .shape, .arrow:
+            styleSlots
+        case .text:
+            textSlots
+        case .select, .lasso, .laser:
+            EmptyView()
+        }
     }
 
     // MARK: - Pen / Highlighter slots
 
     private var penSlots: some View {
         HStack(spacing: 4) {
-            ForEach(Array(viewModel.favoriteColors.enumerated()), id: \.offset) { index, hex in
-                colorDot(index: index, hex: hex)
-            }
-
+            favoriteColorDots
             divider
-
-            ForEach(0..<3, id: \.self) { index in
-                widthButton(index: index)
-            }
-
+            widthPresets
             divider
-
             HStack(spacing: 2) {
                 ForEach([PenStyle.ballpoint, .fountain, .brush], id: \.self) { style in
                     styleButton(style)
+                }
+            }
+        }
+    }
+
+    private var favoriteColorDots: some View {
+        HStack(spacing: 4) {
+            ForEach(Array(viewModel.favoriteColors.enumerated()), id: \.offset) { index, hex in
+                colorDot(index: index, hex: hex)
+            }
+        }
+    }
+
+    private var widthPresets: some View {
+        HStack(spacing: 4) {
+            ForEach(0..<3, id: \.self) { index in
+                widthButton(index: index)
+            }
+        }
+    }
+
+    private var styleSlots: some View {
+        HStack(spacing: 4) {
+            favoriteColorDots
+            divider
+            widthPresets
+        }
+    }
+
+    private var textSlots: some View {
+        HStack(spacing: 4) {
+            favoriteColorDots
+            divider
+            HStack(spacing: 2) {
+                ForEach(FontFamily.allCases, id: \.self) { family in
+                    fontButton(family)
                 }
             }
         }
@@ -62,7 +113,7 @@ struct PenQuickSlotsView: View {
     }
 
     private func colorDot(index: Int, hex: String) -> some View {
-        let isSelected = viewModel.selectedColorHex.caseInsensitiveCompare(hex) == .orderedSame
+        let isSelected = viewModel.styleStrokeColor.caseInsensitiveCompare(hex) == .orderedSame
         return Button {
             viewModel.selectColor(hex)
         } label: {
@@ -134,12 +185,12 @@ struct PenQuickSlotsView: View {
     }
 
     private func widthButton(index: Int) -> some View {
-        let isSelected = viewModel.selectedWidthIndex == index
+        let isSelected = abs(viewModel.styleStrokeWidth - viewModel.penWidthPresets[index]) < 0.01
         let baseDiameter: CGFloat = [5, 8, 12][index]
         let isHighlighter = viewModel.activeTool == .highlighter
         let diameter = baseDiameter + (isHighlighter ? 2 : 0)
         return Button {
-            viewModel.selectWidthPreset(index)
+            viewModel.setStyleStrokeWidth(viewModel.penWidthPresets[index])
         } label: {
             ZStack {
                 Circle()
@@ -175,6 +226,32 @@ struct PenQuickSlotsView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(style.displayName)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func fontButton(_ family: FontFamily) -> some View {
+        let isSelected = viewModel.styleFontFamily == family
+        let label: String
+        switch family {
+        case .handDrawn: label = "Hand"
+        case .normal: label = "Sans"
+        case .code: label = "Code"
+        }
+        return Button {
+            viewModel.setStyleFontFamily(family)
+        } label: {
+            Text(label)
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(isSelected ? MonochromeTheme.invertedInk : MonochromeTheme.inkSecondary)
+                .padding(.horizontal, 8)
+                .frame(height: 30)
+                .background(
+                    Capsule().fill(isSelected ? MonochromeTheme.activeInk : Color.clear)
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(family.rawValue)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 

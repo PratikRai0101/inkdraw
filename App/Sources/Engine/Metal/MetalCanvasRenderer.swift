@@ -3,6 +3,7 @@ import Metal
 import MetalKit
 import simd
 import InkCore
+import RoughSwift
 
 struct BackgroundUniforms {
     var offset: SIMD2<Float>
@@ -25,11 +26,11 @@ struct LiveStrokeState {
     var isComplete: Bool = false
 }
 
-/// 120Hz hybrid Metal renderer. Runs dual-layer compositing:
+/// 120Hz hybrid Metal renderer. Runs multi-layer compositing:
 /// background shader -> cached under-ink highlighter layer -> live highlighter
-/// -> cached ink layer -> live active stroke. During active pan/zoom the cached
-/// committed textures are immediately re-projected by the current camera, then
-/// re-rendered crisply at the settled camera.
+/// -> cached ink layer (vector + textured text/images in z-order) -> live
+/// stroke -> live shape preview -> overlay pass (selection, handles, marquee,
+/// lasso, snap targets, hover ring, laser trail).
 @MainActor
 final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
 
@@ -37,17 +38,26 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
     private let commandQueue: MTLCommandQueue
     private let inkPipelineRGBA: MTLRenderPipelineState
     private let inkPipelineBGRA: MTLRenderPipelineState
+    private let texturedPipelineRGBA: MTLRenderPipelineState
     private let compositePipeline: MTLRenderPipelineState
     private let backgroundPipeline: MTLRenderPipelineState
     private let cache: CommittedLayerCache
+    private let textureCache: TextureCache
 
     weak var viewModel: CanvasViewModel?
     var liveStroke: LiveStrokeState?
+    var onNeedsRedraw: (@MainActor () -> Void)?
 
     private var lastSceneRevision: Int = -1
+    private var lastBackdrop: CanvasViewModel.RenderBackdrop?
     private var isCameraInteracting = false
+
     private var liveInkBuffer: MTLBuffer?
     private var liveInkCapacity = 0
+    private var previewBuffer: MTLBuffer?
+    private var previewCapacity = 0
+    private var overlayBuffer: MTLBuffer?
+    private var overlayCapacity = 0
     private var compositeBuffer: MTLBuffer?
     private var compositeCapacity = 0
 
@@ -58,11 +68,14 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         guard let queue = device.makeCommandQueue() else { return nil }
         self.commandQueue = queue
         self.cache = CommittedLayerCache(device: device)
+        self.textureCache = TextureCache(device: device)
 
         guard let library = device.makeDefaultLibrary() else { return nil }
         guard
             let inkVertex = library.makeFunction(name: "inkVertexShader"),
             let inkFragment = library.makeFunction(name: "inkFragmentShader"),
+            let texturedVertex = library.makeFunction(name: "texturedVertexShader"),
+            let texturedFragment = library.makeFunction(name: "texturedFragmentShader"),
             let compositeVertex = library.makeFunction(name: "compositeVertexShader"),
             let compositeFragment = library.makeFunction(name: "compositeFragmentShader"),
             let backgroundVertex = library.makeFunction(name: "backgroundVertexShader"),
@@ -109,6 +122,12 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                 pixelFormat: .bgra8Unorm,
                 blending: true
             ),
+            let texturedRGBA = makePipeline(
+                vertex: texturedVertex,
+                fragment: texturedFragment,
+                pixelFormat: .rgba8Unorm,
+                blending: true
+            ),
             let composite = makePipeline(
                 vertex: compositeVertex,
                 fragment: compositeFragment,
@@ -127,29 +146,31 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
 
         self.inkPipelineRGBA = inkRGBA
         self.inkPipelineBGRA = inkBGRA
+        self.texturedPipelineRGBA = texturedRGBA
         self.compositePipeline = composite
         self.backgroundPipeline = background
 
         super.init()
+
+        textureCache.onTextureReady = { [weak self] in
+            guard let self else { return }
+            self.cache.markNeedsRerender()
+            self.onNeedsRedraw?()
+        }
     }
 
     // MARK: - Camera interaction
 
-    /// Called when a pan/zoom gesture begins. Committed textures keep reprojecting
-    /// immediately with the live camera until the gesture ends.
     func beginCameraInteraction() {
         isCameraInteracting = true
     }
 
-    /// Called when a pan/zoom gesture settles: triggers a crisp re-render of the
-    /// committed layers at the final camera.
     func endCameraInteraction() {
         guard isCameraInteracting else { return }
         isCameraInteracting = false
         cache.markNeedsRerender()
     }
 
-    /// Forces the committed scene cache to re-render on the next frame.
     func invalidateCommittedCache() {
         cache.markNeedsRerender()
     }
@@ -158,6 +179,7 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         cache.markNeedsRerender()
+        onNeedsRedraw?()
     }
 
     func draw(in view: MTKView) {
@@ -173,16 +195,19 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         let pixelHeight = max(Int(drawableSize.height.rounded()), 1)
         let pixelScale = Float(drawableSize.width / max(viewportPoints.width, 1))
 
-        // Element commit / undo / redo marks the committed scene stale.
         let sceneRevision = viewModel.revision
         if sceneRevision != lastSceneRevision {
             lastSceneRevision = sceneRevision
             cache.markNeedsRerender()
         }
 
+        let backdrop = viewModel.backdrop
+        if backdrop != lastBackdrop {
+            lastBackdrop = backdrop
+            cache.markNeedsRerender()
+        }
+
         let camera = viewModel.camera
-        // Programmatic camera changes outside an active gesture re-render instead
-        // of stretching the old cache.
         if !isCameraInteracting, cache.hasRenderableCache, let cachedCamera = cache.cachedCamera,
            cachedCamera != camera
         {
@@ -194,11 +219,15 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return }
         commandBuffer.label = "InkDraw.Frame"
 
+        let darkFilter = backdrop.appliesPerceptualDarkFilter ? FilterUniforms.darkMode : FilterUniforms.disabled
+
         if cache.needsRerender || !cache.hasRenderableCache {
             renderCommittedScene(
                 commandBuffer: commandBuffer,
                 camera: camera,
-                viewportPoints: viewportPoints
+                viewportPoints: viewportPoints,
+                backdrop: backdrop,
+                pixelScale: pixelScale
             )
         }
 
@@ -216,7 +245,6 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             )
         )
 
-        let backdrop = viewModel.backdrop
         encodeBackground(
             encoder: encoder,
             backdrop: backdrop,
@@ -225,17 +253,14 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             pixelScale: pixelScale
         )
 
-        var filterUniforms = backdrop.appliesPerceptualDarkFilter
-            ? FilterUniforms.darkMode
-            : FilterUniforms.disabled
+        var compositeFilter = FilterUniforms.disabled
         var cameraUniforms = CameraUniforms(
             camera: camera,
             viewportPoints: viewportPoints,
             pixelScale: pixelScale
         )
 
-        // Under-ink highlighter pass, then opaque ink pass. The live stroke slots
-        // into the same layering so a live highlighter sits under committed ink.
+        // Under-ink highlighter layer (filter baked during committed render).
         encodeComposite(
             encoder: encoder,
             texture: cache.highlighterTexture,
@@ -243,15 +268,16 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             cachedCamera: cache.cachedCamera,
             cachedViewportSize: cache.cachedViewportSize,
             viewportPoints: viewportPoints,
-            filterUniforms: &filterUniforms
+            filterUniforms: &compositeFilter
         )
 
         if let live = liveStroke, live.style == .highlighter, !live.points.isEmpty {
+            var filter = darkFilter
             encodeLiveStroke(
                 live,
                 encoder: encoder,
                 cameraUniforms: &cameraUniforms,
-                filterUniforms: &filterUniforms
+                filterUniforms: &filter
             )
         }
 
@@ -262,15 +288,50 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             cachedCamera: cache.cachedCamera,
             cachedViewportSize: cache.cachedViewportSize,
             viewportPoints: viewportPoints,
-            filterUniforms: &filterUniforms
+            filterUniforms: &compositeFilter
         )
 
         if let live = liveStroke, live.style != .highlighter, !live.points.isEmpty {
+            var filter = darkFilter
             encodeLiveStroke(
                 live,
                 encoder: encoder,
                 cameraUniforms: &cameraUniforms,
-                filterUniforms: &filterUniforms
+                filterUniforms: &filter
+            )
+        }
+
+        // Live draw-and-hold / shape-tool preview.
+        if let preview = viewModel.shapePreview {
+            let vertices = ElementTessellator.tessellateVector(preview)
+            if !vertices.isEmpty {
+                encodeOverlayVertices(
+                    vertices,
+                    pipeline: inkPipelineBGRA,
+                    buffer: &previewBuffer,
+                    capacity: &previewCapacity,
+                    encoder: encoder,
+                    cameraUniforms: &cameraUniforms,
+                    filterUniforms: darkFilter
+                )
+            }
+        }
+
+        // Overlay pass: selection, handles, marquee, lasso, snap, hover, laser.
+        let overlayVertices = OverlayTessellator.tessellate(
+            viewModel: viewModel,
+            zoom: camera.zoom,
+            now: CACurrentMediaTime()
+        )
+        if !overlayVertices.isEmpty {
+            encodeOverlayVertices(
+                overlayVertices,
+                pipeline: inkPipelineBGRA,
+                buffer: &overlayBuffer,
+                capacity: &overlayCapacity,
+                encoder: encoder,
+                cameraUniforms: &cameraUniforms,
+                filterUniforms: .disabled
             )
         }
 
@@ -284,7 +345,9 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
     private func renderCommittedScene(
         commandBuffer: MTLCommandBuffer,
         camera: Camera2D,
-        viewportPoints: CGSize
+        viewportPoints: CGSize,
+        backdrop: CanvasViewModel.RenderBackdrop,
+        pixelScale: Float
     ) {
         let visibleRect = camera.visibleWorldRect(
             screenSize: Point2D(x: Double(viewportPoints.width), y: Double(viewportPoints.height))
@@ -296,28 +359,152 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             elements = []
         }
 
+        let darkFilter = backdrop.appliesPerceptualDarkFilter ? FilterUniforms.darkMode : FilterUniforms.disabled
+        let textScale = Double(max(camera.zoom, 0.05) * Double(pixelScale))
+
         var highlighterVertices: [InkVertex] = []
         var inkVertices: [InkVertex] = []
+        var texturedVertices: [TexturedVertex] = []
+        var commands: [CommittedDrawCommand] = []
+
+        func appendInkBatch(_ vertices: [InkVertex]) {
+            guard !vertices.isEmpty else { return }
+            let offset = inkVertices.count
+            inkVertices.append(contentsOf: vertices)
+            commands.append(.ink(offset: offset, count: vertices.count))
+        }
+
+        func appendTexturedBatch(
+            texture: MTLTexture,
+            element: CanvasElement,
+            opacity: Double,
+            filter: FilterUniforms
+        ) {
+            let quads = texturedQuadVertices(for: element, opacity: opacity)
+            guard quads.count == 6 else { return }
+            let offset = texturedVertices.count
+            texturedVertices.append(contentsOf: quads)
+            commands.append(.textured(offset: offset, count: 6, texture: texture, filter: filter))
+        }
 
         for element in elements {
-            guard case .stroke(let stroke) = element else { continue }
-            let vertices = StrokeTessellator.tessellate(stroke: stroke, isComplete: true)
-            guard !vertices.isEmpty else { continue }
-            if stroke.isHighlighter {
-                highlighterVertices.append(contentsOf: vertices)
-            } else {
-                inkVertices.append(contentsOf: vertices)
+            switch element {
+            case .stroke(let stroke):
+                let vertices = StrokeTessellator.tessellate(stroke: stroke, isComplete: true)
+                guard !vertices.isEmpty else { continue }
+                if stroke.isHighlighter {
+                    highlighterVertices.append(contentsOf: vertices)
+                } else {
+                    appendInkBatch(vertices)
+                }
+
+            case .shape(let shape):
+                appendInkBatch(ElementTessellator.tessellateShape(shape))
+
+            case .arrow(let arrow):
+                appendInkBatch(ElementTessellator.tessellateArrow(arrow))
+
+            case .frame(let frame):
+                appendInkBatch(ElementTessellator.tessellateFrame(frame))
+                if let name = frame.name, !name.isEmpty,
+                   let pill = ElementTessellator.frameTitlePillRect(for: frame)
+                {
+                    let borderHex = frame.strokeColor.lowercased() == "#1e1e1e" ? "#868e96" : frame.strokeColor
+                    let titleElement = TextElement(
+                        id: "\(frame.id)-frame-title",
+                        x: pill.x + 8,
+                        y: pill.y,
+                        width: max(pill.width - 12, 12),
+                        height: pill.height,
+                        strokeColor: borderHex,
+                        opacity: frame.opacity,
+                        text: name,
+                        fontSize: 12,
+                        fontFamily: .normal,
+                        textAlign: .left,
+                        verticalAlign: .middle
+                    )
+                    if let texture = textureCache.textTexture(for: titleElement, requestedScale: textScale) {
+                        appendTexturedBatch(
+                            texture: texture,
+                            element: .text(titleElement),
+                            opacity: frame.opacity,
+                            filter: darkFilter
+                        )
+                    }
+                }
+
+            case .text(let text):
+                if let editing = viewModel?.textEditing, editing.elementId == text.id {
+                    continue
+                }
+                if let texture = textureCache.textTexture(for: text, requestedScale: textScale) {
+                    appendTexturedBatch(
+                        texture: texture,
+                        element: .text(text),
+                        opacity: text.opacity,
+                        filter: darkFilter
+                    )
+                }
+
+            case .image(let image):
+                let dataURL = viewModel?.boardFiles[image.fileId]?.dataURL ?? ""
+                if let texture = textureCache.imageTexture(fileId: image.fileId, dataURL: dataURL) {
+                    // ADR-0005: images are never perceptually inverted.
+                    appendTexturedBatch(
+                        texture: texture,
+                        element: .image(image),
+                        opacity: image.opacity,
+                        filter: .disabled
+                    )
+                }
+
+            case .unknown:
+                break
             }
         }
 
-        cache.render(
-            commandBuffer: commandBuffer,
+        let content = CommittedSceneContent(
             highlighterVertices: highlighterVertices,
             inkVertices: inkVertices,
+            texturedVertices: texturedVertices,
+            commands: commands
+        )
+        cache.render(
+            commandBuffer: commandBuffer,
+            content: content,
             camera: camera,
             viewportPoints: viewportPoints,
-            inkPipeline: inkPipelineRGBA
+            inkPipeline: inkPipelineRGBA,
+            texturedPipeline: texturedPipelineRGBA,
+            filterUniforms: darkFilter
         )
+    }
+
+    private func texturedQuadVertices(for element: CanvasElement, opacity: Double) -> [TexturedVertex] {
+        let width = element.width
+        let height = element.height
+        guard width > 0, height > 0 else { return [] }
+        let topLeft = ElementGeometry.localToWorld(Point2D(x: 0, y: 0), element: element)
+        let topRight = ElementGeometry.localToWorld(Point2D(x: width, y: 0), element: element)
+        let bottomRight = ElementGeometry.localToWorld(Point2D(x: width, y: height), element: element)
+        let bottomLeft = ElementGeometry.localToWorld(Point2D(x: 0, y: height), element: element)
+        let color = SIMD4<Float>(1, 1, 1, Float(min(max(opacity, 0), 1)))
+        func vertex(_ point: Point2D, _ u: Float, _ v: Float) -> TexturedVertex {
+            TexturedVertex(
+                color: color,
+                position: SIMD2<Float>(Float(point.x), Float(point.y)),
+                uv: SIMD2<Float>(u, v)
+            )
+        }
+        return [
+            vertex(topLeft, 0, 0),
+            vertex(topRight, 1, 0),
+            vertex(bottomLeft, 0, 1),
+            vertex(topRight, 1, 0),
+            vertex(bottomRight, 1, 1),
+            vertex(bottomLeft, 0, 1),
+        ]
     }
 
     // MARK: - Background / paper template
@@ -400,9 +587,6 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        // The cached texture covers the world rect visible at `cachedCamera`.
-        // Projecting its corners through the live `camera` gives instant
-        // reprojection during active pan/zoom.
         let worldRect = cachedCamera.visibleWorldRect(
             screenSize: Point2D(
                 x: Double(cachedViewportSize.width),
@@ -453,7 +637,7 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         return SIMD4<Float>(ndcX, ndcY, 0, 1)
     }
 
-    // MARK: - Live stroke
+    // MARK: - Live stroke / overlay passes
 
     private func encodeLiveStroke(
         _ live: LiveStrokeState,
@@ -480,6 +664,44 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         )
         encoder.setFragmentBytes(
             &filterUniforms,
+            length: MemoryLayout<FilterUniforms>.stride,
+            index: 0
+        )
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
+    }
+
+    private func encodeOverlayVertices(
+        _ vertices: [InkVertex],
+        pipeline: MTLRenderPipelineState,
+        buffer: inout MTLBuffer?,
+        capacity: inout Int,
+        encoder: MTLRenderCommandEncoder,
+        cameraUniforms: inout CameraUniforms,
+        filterUniforms: FilterUniforms
+    ) {
+        guard !vertices.isEmpty else { return }
+        let byteCount = vertices.count * MemoryLayout<InkVertex>.stride
+        if buffer == nil || capacity < byteCount {
+            let newCapacity = max(byteCount, 8192)
+            buffer = device.makeBuffer(length: newCapacity, options: .storageModeShared)
+            capacity = newCapacity
+        }
+        guard let target = buffer else { return }
+        vertices.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            memcpy(target.contents(), baseAddress, byteCount)
+        }
+
+        var filterCopy = filterUniforms
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setVertexBuffer(target, offset: 0, index: 0)
+        encoder.setVertexBytes(
+            &cameraUniforms,
+            length: MemoryLayout<CameraUniforms>.stride,
+            index: 1
+        )
+        encoder.setFragmentBytes(
+            &filterCopy,
             length: MemoryLayout<FilterUniforms>.stride,
             index: 0
         )
@@ -518,3 +740,4 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         return buffer
     }
 }
+

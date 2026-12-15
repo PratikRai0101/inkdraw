@@ -477,6 +477,295 @@ public enum ElementKind: String, Codable, CaseIterable, Hashable, Sendable {
     case text
     case frame
     case image
+    case unknown
+}
+
+// MARK: - Excalidraw v2 compatibility types
+
+/// Excalidraw v2 arrowhead styles (`startArrowhead` / `endArrowhead`).
+public enum ArrowheadStyle: String, Codable, CaseIterable, Hashable, Sendable {
+    case none
+    case arrow
+    case bar
+    case dot
+    case triangle
+    case crowfootOne = "crowfoot_one"
+    case crowfootMany = "crowfoot_many"
+    case crowfootOneOrMany = "crowfoot_one_or_many"
+}
+
+/// Arrow routing preference derived from `elbowed` and `roundness`.
+public enum ArrowRoutingStyle: String, Codable, CaseIterable, Hashable, Sendable {
+    case sharp
+    case curved
+    case elbowed
+}
+
+/// Excalidraw `roundness` descriptor. `type == 3` is adaptive proportional
+/// rounding; `type == 2` is legacy rounding with an explicit `value`.
+public struct Roundness: Codable, Hashable, Sendable {
+    public var type: Int
+    public var value: Double?
+
+    public init(type: Int = 3, value: Double? = nil) {
+        self.type = type
+        self.value = value
+    }
+
+    public static let adaptive = Roundness(type: 3, value: nil)
+}
+
+public enum BoundElementType: Hashable, Sendable, Codable {
+    case arrow
+    case text
+    case other(String)
+
+    public var rawValue: String {
+        switch self {
+        case .arrow: return "arrow"
+        case .text: return "text"
+        case .other(let value): return value
+        }
+    }
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "arrow": self = .arrow
+        case "text": self = .text
+        default: self = .other(rawValue)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// Excalidraw `boundElements` reference entry.
+public struct BoundElementRef: Codable, Hashable, Sendable {
+    public var id: String
+    public var type: BoundElementType
+
+    public init(id: String, type: BoundElementType) {
+        self.id = id
+        self.type = type
+    }
+}
+
+/// Excalidraw arrow binding (`startBinding` / `endBinding`).
+public struct ArrowBinding: Codable, Hashable, Sendable {
+    public var elementId: String
+    public var focus: Double
+    public var gap: Double
+    public var fixedPoint: Point2D?
+
+    public init(
+        elementId: String,
+        focus: Double = 0,
+        gap: Double = 0,
+        fixedPoint: Point2D? = nil
+    ) {
+        self.elementId = elementId
+        self.focus = focus
+        self.gap = gap
+        self.fixedPoint = fixedPoint
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case elementId
+        case focus
+        case gap
+        case fixedPoint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        elementId = try container.decode(String.self, forKey: .elementId)
+        focus = try container.decodeIfPresent(Double.self, forKey: .focus) ?? 0
+        gap = try container.decodeIfPresent(Double.self, forKey: .gap) ?? 0
+        if let pointArray = try? container.decodeIfPresent([Double].self, forKey: .fixedPoint),
+           pointArray.count >= 2
+        {
+            fixedPoint = Point2D(x: pointArray[0], y: pointArray[1])
+        } else if let point = try? container.decodeIfPresent(Point2D.self, forKey: .fixedPoint) {
+            fixedPoint = point
+        } else {
+            fixedPoint = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(elementId, forKey: .elementId)
+        try container.encode(focus, forKey: .focus)
+        try container.encode(gap, forKey: .gap)
+        if let fixedPoint {
+            try container.encode([fixedPoint.x, fixedPoint.y], forKey: .fixedPoint)
+        } else {
+            try container.encodeNil(forKey: .fixedPoint)
+        }
+    }
+}
+
+/// Embedded binary asset inside `.excalidraw` `files`.
+public struct ExcalidrawEmbeddedFile: Codable, Hashable, Sendable {
+    public var id: String
+    public var mimeType: String
+    public var dataURL: String
+    public var created: Int
+    public var lastRetrieved: Int
+    public var extraFields: [String: JSONValue]
+
+    public init(
+        id: String,
+        mimeType: String = "image/png",
+        dataURL: String,
+        created: Int = 0,
+        lastRetrieved: Int = 0,
+        extraFields: [String: JSONValue] = [:]
+    ) {
+        self.id = id
+        self.mimeType = mimeType
+        self.dataURL = dataURL
+        self.created = created
+        self.lastRetrieved = lastRetrieved
+        self.extraFields = extraFields
+    }
+}
+
+/// Forward-compatible storage for Excalidraw element types this app does not
+/// model natively (e.g. `embeddable`, `iframe`, `magicframe`). The complete raw
+/// JSON object is kept verbatim so web round-trips lose zero data.
+public struct UnknownElement: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public var raw: [String: JSONValue]
+
+    public init(raw: [String: JSONValue]) {
+        self.raw = raw
+    }
+
+    public init(
+        id: String = UUID().uuidString,
+        type: String,
+        x: Double = 0,
+        y: Double = 0,
+        width: Double = 0,
+        height: Double = 0,
+        angle: Double = 0,
+        fields: [String: JSONValue] = [:]
+    ) {
+        var raw = fields
+        raw["id"] = .string(id)
+        raw["type"] = .string(type)
+        raw["x"] = .number(x)
+        raw["y"] = .number(y)
+        raw["width"] = .number(width)
+        raw["height"] = .number(height)
+        raw["angle"] = .number(angle)
+        self.raw = raw
+    }
+
+    private func number(_ key: String, default defaultValue: Double = 0) -> Double {
+        raw[key]?.numberValue ?? defaultValue
+    }
+
+    private mutating func setNumber(_ key: String, _ value: Double) {
+        raw[key] = .number(value)
+    }
+
+    public var id: String {
+        get { raw["id"]?.stringValue ?? "" }
+        set { raw["id"] = .string(newValue) }
+    }
+
+    public var typeName: String {
+        get { raw["type"]?.stringValue ?? "unknown" }
+        set { raw["type"] = .string(newValue) }
+    }
+
+    public var x: Double {
+        get { number("x") }
+        set { setNumber("x", newValue) }
+    }
+
+    public var y: Double {
+        get { number("y") }
+        set { setNumber("y", newValue) }
+    }
+
+    public var width: Double {
+        get { number("width") }
+        set { setNumber("width", newValue) }
+    }
+
+    public var height: Double {
+        get { number("height") }
+        set { setNumber("height", newValue) }
+    }
+
+    public var angle: Double {
+        get { number("angle") }
+        set { setNumber("angle", newValue) }
+    }
+
+    public var strokeColor: String {
+        get { raw["strokeColor"]?.stringValue ?? "#1e1e1e" }
+        set { raw["strokeColor"] = .string(newValue) }
+    }
+
+    public var backgroundColor: String {
+        get { raw["backgroundColor"]?.stringValue ?? "transparent" }
+        set { raw["backgroundColor"] = .string(newValue) }
+    }
+
+    public var opacity: Double {
+        get {
+            guard let value = raw["opacity"]?.numberValue else { return 1 }
+            return value > 1 ? value / 100 : value
+        }
+        set { raw["opacity"] = .number(newValue * 100) }
+    }
+
+    public var strokeWidth: Double {
+        get { number("strokeWidth", default: 1) }
+        set { setNumber("strokeWidth", newValue) }
+    }
+
+    public var roughness: Int {
+        get { Int(number("roughness", default: 1)) }
+        set { setNumber("roughness", Double(newValue)) }
+    }
+
+    public var seed: UInt32 {
+        get { UInt32(max(0, number("seed", default: 1))) }
+        set { setNumber("seed", Double(newValue)) }
+    }
+
+    public var groupIds: [String] {
+        get { raw["groupIds"]?.arrayValue?.compactMap(\.stringValue) ?? [] }
+        set { raw["groupIds"] = .array(newValue.map { .string($0) }) }
+    }
+
+    public var isDeleted: Bool {
+        get { raw["isDeleted"]?.boolValue ?? false }
+        set { raw["isDeleted"] = .bool(newValue) }
+    }
+
+    public var locked: Bool {
+        get { raw["locked"]?.boolValue ?? false }
+        set { raw["locked"] = .bool(newValue) }
+    }
+
+    public var customData: [String: JSONValue] {
+        get { raw["customData"]?.objectValue ?? [:] }
+        set { raw["customData"] = .object(newValue) }
+    }
 }
 
 // MARK: - Concrete Elements
@@ -503,6 +792,13 @@ public struct StrokeElement: Codable, Equatable, Hashable, Sendable, Identifiabl
     /// Excalidraw's `freedraw` representation so the Phase 2 codec drops straight on.
     public var points: [StrokePoint]
     public var penStyle: PenStyle
+    public var frameId: String?
+    public var boundElements: [BoundElementRef]?
+    public var version: Int
+    public var versionNonce: Int
+    public var updated: Int
+    public var index: String?
+    public var extraFields: [String: JSONValue]
 
     /// Memberwise initializer for local-space points (codec / serialization path).
     public init(
@@ -523,7 +819,14 @@ public struct StrokeElement: Codable, Equatable, Hashable, Sendable, Identifiabl
         locked: Bool = false,
         customData: [String: JSONValue] = [:],
         points: [StrokePoint],
-        penStyle: PenStyle = .ballpoint
+        penStyle: PenStyle = .ballpoint,
+        frameId: String? = nil,
+        boundElements: [BoundElementRef]? = nil,
+        version: Int = 1,
+        versionNonce: Int = 0,
+        updated: Int = 0,
+        index: String? = nil,
+        extraFields: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.x = x
@@ -543,6 +846,13 @@ public struct StrokeElement: Codable, Equatable, Hashable, Sendable, Identifiabl
         self.customData = customData
         self.points = points
         self.penStyle = penStyle
+        self.frameId = frameId
+        self.boundElements = boundElements
+        self.version = version
+        self.versionNonce = versionNonce
+        self.updated = updated
+        self.index = index
+        self.extraFields = extraFields
     }
 
     /// Convenience initializer taking world-space points. Computes the bounding
@@ -559,7 +869,14 @@ public struct StrokeElement: Codable, Equatable, Hashable, Sendable, Identifiabl
         seed: UInt32 = 1,
         groupIds: [String] = [],
         locked: Bool = false,
-        customData: [String: JSONValue] = [:]
+        customData: [String: JSONValue] = [:],
+        frameId: String? = nil,
+        boundElements: [BoundElementRef]? = nil,
+        version: Int = 1,
+        versionNonce: Int = 0,
+        updated: Int = 0,
+        index: String? = nil,
+        extraFields: [String: JSONValue] = [:]
     ) {
         let bounds = Rect2D.bounding(worldPoints.map(\.point))
         self.init(
@@ -589,7 +906,14 @@ public struct StrokeElement: Codable, Equatable, Hashable, Sendable, Identifiabl
                     timestamp: $0.timestamp
                 )
             },
-            penStyle: penStyle
+            penStyle: penStyle,
+            frameId: frameId,
+            boundElements: boundElements,
+            version: version,
+            versionNonce: versionNonce,
+            updated: updated,
+            index: index,
+            extraFields: extraFields
         )
     }
 
@@ -659,6 +983,14 @@ public struct ShapeElement: Codable, Equatable, Hashable, Sendable, Identifiable
     public var cornerRadius: Double
     /// Optional extra control points in local space (lines, polygons, custom shapes).
     public var points: [Point2D]
+    public var roundness: Roundness?
+    public var frameId: String?
+    public var boundElements: [BoundElementRef]?
+    public var version: Int
+    public var versionNonce: Int
+    public var updated: Int
+    public var index: String?
+    public var extraFields: [String: JSONValue]
 
     public init(
         id: String = UUID().uuidString,
@@ -681,7 +1013,15 @@ public struct ShapeElement: Codable, Equatable, Hashable, Sendable, Identifiable
         fillStyle: ShapeFillStyle = .hachure,
         strokeStyle: StrokeStyle = .solid,
         cornerRadius: Double = 0,
-        points: [Point2D] = []
+        points: [Point2D] = [],
+        roundness: Roundness? = nil,
+        frameId: String? = nil,
+        boundElements: [BoundElementRef]? = nil,
+        version: Int = 1,
+        versionNonce: Int = 0,
+        updated: Int = 0,
+        index: String? = nil,
+        extraFields: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.x = x
@@ -704,6 +1044,31 @@ public struct ShapeElement: Codable, Equatable, Hashable, Sendable, Identifiable
         self.strokeStyle = strokeStyle
         self.cornerRadius = cornerRadius
         self.points = points
+        self.roundness = roundness
+        self.frameId = frameId
+        self.boundElements = boundElements
+        self.version = version
+        self.versionNonce = versionNonce
+        self.updated = updated
+        self.index = index
+        self.extraFields = extraFields
+    }
+
+    /// Effective corner radius in local units, combining the InkDraw
+    /// `cornerRadius` field with Excalidraw's adaptive `roundness`.
+    public var effectiveCornerRadius: Double {
+        if cornerRadius > 0 { return cornerRadius }
+        guard let roundness else { return 0 }
+        let limit = min(abs(width), abs(height)) * 0.5
+        switch roundness.type {
+        case 3:
+            let adaptive = min(max(min(abs(width), abs(height)) * 0.25, 8), 32)
+            return min(adaptive, limit)
+        case 2:
+            return min(max(roundness.value ?? 0, 0), limit)
+        default:
+            return min(max(roundness.value ?? 0, 0), limit)
+        }
     }
 }
 
@@ -729,11 +1094,94 @@ public struct ArrowElement: Codable, Equatable, Hashable, Sendable, Identifiable
     /// (start and end); routed arrows may carry more.
     public var points: [Point2D]
     public var strokeStyle: StrokeStyle
-    public var arrowheadStart: Bool
-    public var arrowheadEnd: Bool
     public var elbowed: Bool
-    public var startElementId: String?
-    public var endElementId: String?
+    public var startBinding: ArrowBinding?
+    public var endBinding: ArrowBinding?
+    public var arrowheadStartStyle: ArrowheadStyle
+    public var arrowheadEndStyle: ArrowheadStyle
+    public var roundness: Roundness?
+    public var frameId: String?
+    public var boundElements: [BoundElementRef]?
+    public var version: Int
+    public var versionNonce: Int
+    public var updated: Int
+    public var index: String?
+    public var extraFields: [String: JSONValue]
+
+    public var arrowheadStart: Bool {
+        get { arrowheadStartStyle != .none }
+        set {
+            if newValue {
+                if arrowheadStartStyle == .none { arrowheadStartStyle = .arrow }
+            } else {
+                arrowheadStartStyle = .none
+            }
+        }
+    }
+
+    public var arrowheadEnd: Bool {
+        get { arrowheadEndStyle != .none }
+        set {
+            if newValue {
+                if arrowheadEndStyle == .none { arrowheadEndStyle = .arrow }
+            } else {
+                arrowheadEndStyle = .none
+            }
+        }
+    }
+
+    public var startElementId: String? {
+        get { startBinding?.elementId }
+        set {
+            if let newValue {
+                startBinding = ArrowBinding(
+                    elementId: newValue,
+                    focus: startBinding?.focus ?? 0,
+                    gap: startBinding?.gap ?? 0,
+                    fixedPoint: startBinding?.fixedPoint
+                )
+            } else {
+                startBinding = nil
+            }
+        }
+    }
+
+    public var endElementId: String? {
+        get { endBinding?.elementId }
+        set {
+            if let newValue {
+                endBinding = ArrowBinding(
+                    elementId: newValue,
+                    focus: endBinding?.focus ?? 0,
+                    gap: endBinding?.gap ?? 0,
+                    fixedPoint: endBinding?.fixedPoint
+                )
+            } else {
+                endBinding = nil
+            }
+        }
+    }
+
+    public var routingStyle: ArrowRoutingStyle {
+        get {
+            if elbowed { return .elbowed }
+            if roundness != nil { return .curved }
+            return .sharp
+        }
+        set {
+            switch newValue {
+            case .sharp:
+                elbowed = false
+                roundness = nil
+            case .curved:
+                elbowed = false
+                roundness = Roundness(type: 2, value: nil)
+            case .elbowed:
+                elbowed = true
+                roundness = nil
+            }
+        }
+    }
 
     public init(
         id: String = UUID().uuidString,
@@ -758,7 +1206,19 @@ public struct ArrowElement: Codable, Equatable, Hashable, Sendable, Identifiable
         arrowheadEnd: Bool = true,
         elbowed: Bool = false,
         startElementId: String? = nil,
-        endElementId: String? = nil
+        endElementId: String? = nil,
+        startBinding: ArrowBinding? = nil,
+        endBinding: ArrowBinding? = nil,
+        arrowheadStartStyle: ArrowheadStyle? = nil,
+        arrowheadEndStyle: ArrowheadStyle? = nil,
+        roundness: Roundness? = nil,
+        frameId: String? = nil,
+        boundElements: [BoundElementRef]? = nil,
+        version: Int = 1,
+        versionNonce: Int = 0,
+        updated: Int = 0,
+        index: String? = nil,
+        extraFields: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.x = x
@@ -778,11 +1238,23 @@ public struct ArrowElement: Codable, Equatable, Hashable, Sendable, Identifiable
         self.customData = customData
         self.points = points
         self.strokeStyle = strokeStyle
-        self.arrowheadStart = arrowheadStart
-        self.arrowheadEnd = arrowheadEnd
         self.elbowed = elbowed
-        self.startElementId = startElementId
-        self.endElementId = endElementId
+        self.startBinding = startBinding ?? startElementId.map {
+            ArrowBinding(elementId: $0, focus: 0, gap: 0, fixedPoint: nil)
+        }
+        self.endBinding = endBinding ?? endElementId.map {
+            ArrowBinding(elementId: $0, focus: 0, gap: 0, fixedPoint: nil)
+        }
+        self.arrowheadStartStyle = arrowheadStartStyle ?? (arrowheadStart ? .arrow : .none)
+        self.arrowheadEndStyle = arrowheadEndStyle ?? (arrowheadEnd ? .arrow : .none)
+        self.roundness = roundness
+        self.frameId = frameId
+        self.boundElements = boundElements
+        self.version = version
+        self.versionNonce = versionNonce
+        self.updated = updated
+        self.index = index
+        self.extraFields = extraFields
     }
 }
 
@@ -811,6 +1283,15 @@ public struct TextElement: Codable, Equatable, Hashable, Sendable, Identifiable 
     public var textAlign: TextAlign
     public var verticalAlign: VerticalAlign
     public var containerId: String?
+    public var lineHeight: Double?
+    public var excalidrawFontFamily: Int?
+    public var frameId: String?
+    public var boundElements: [BoundElementRef]?
+    public var version: Int
+    public var versionNonce: Int
+    public var updated: Int
+    public var index: String?
+    public var extraFields: [String: JSONValue]
 
     public init(
         id: String = UUID().uuidString,
@@ -835,7 +1316,16 @@ public struct TextElement: Codable, Equatable, Hashable, Sendable, Identifiable 
         fontFamily: FontFamily = .handDrawn,
         textAlign: TextAlign = .left,
         verticalAlign: VerticalAlign = .top,
-        containerId: String? = nil
+        containerId: String? = nil,
+        lineHeight: Double? = nil,
+        excalidrawFontFamily: Int? = nil,
+        frameId: String? = nil,
+        boundElements: [BoundElementRef]? = nil,
+        version: Int = 1,
+        versionNonce: Int = 0,
+        updated: Int = 0,
+        index: String? = nil,
+        extraFields: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.x = x
@@ -860,6 +1350,15 @@ public struct TextElement: Codable, Equatable, Hashable, Sendable, Identifiable 
         self.textAlign = textAlign
         self.verticalAlign = verticalAlign
         self.containerId = containerId
+        self.lineHeight = lineHeight
+        self.excalidrawFontFamily = excalidrawFontFamily
+        self.frameId = frameId
+        self.boundElements = boundElements
+        self.version = version
+        self.versionNonce = versionNonce
+        self.updated = updated
+        self.index = index
+        self.extraFields = extraFields
     }
 }
 
@@ -882,6 +1381,13 @@ public struct FrameElement: Codable, Equatable, Hashable, Sendable, Identifiable
     public var customData: [String: JSONValue]
 
     public var name: String?
+    public var frameId: String?
+    public var boundElements: [BoundElementRef]?
+    public var version: Int
+    public var versionNonce: Int
+    public var updated: Int
+    public var index: String?
+    public var extraFields: [String: JSONValue]
 
     public init(
         id: String = UUID().uuidString,
@@ -900,7 +1406,14 @@ public struct FrameElement: Codable, Equatable, Hashable, Sendable, Identifiable
         isDeleted: Bool = false,
         locked: Bool = false,
         customData: [String: JSONValue] = [:],
-        name: String? = nil
+        name: String? = nil,
+        frameId: String? = nil,
+        boundElements: [BoundElementRef]? = nil,
+        version: Int = 1,
+        versionNonce: Int = 0,
+        updated: Int = 0,
+        index: String? = nil,
+        extraFields: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.x = x
@@ -919,6 +1432,13 @@ public struct FrameElement: Codable, Equatable, Hashable, Sendable, Identifiable
         self.locked = locked
         self.customData = customData
         self.name = name
+        self.frameId = frameId
+        self.boundElements = boundElements
+        self.version = version
+        self.versionNonce = versionNonce
+        self.updated = updated
+        self.index = index
+        self.extraFields = extraFields
     }
 }
 
@@ -946,6 +1466,13 @@ public struct ImageElement: Codable, Equatable, Hashable, Sendable, Identifiable
     public var mimeType: String
     public var naturalWidth: Double
     public var naturalHeight: Double
+    public var frameId: String?
+    public var boundElements: [BoundElementRef]?
+    public var version: Int
+    public var versionNonce: Int
+    public var updated: Int
+    public var index: String?
+    public var extraFields: [String: JSONValue]
 
     public init(
         id: String = UUID().uuidString,
@@ -968,7 +1495,14 @@ public struct ImageElement: Codable, Equatable, Hashable, Sendable, Identifiable
         assetHash: String? = nil,
         mimeType: String = "image/png",
         naturalWidth: Double = 0,
-        naturalHeight: Double = 0
+        naturalHeight: Double = 0,
+        frameId: String? = nil,
+        boundElements: [BoundElementRef]? = nil,
+        version: Int = 1,
+        versionNonce: Int = 0,
+        updated: Int = 0,
+        index: String? = nil,
+        extraFields: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.x = x
@@ -991,6 +1525,13 @@ public struct ImageElement: Codable, Equatable, Hashable, Sendable, Identifiable
         self.mimeType = mimeType
         self.naturalWidth = naturalWidth
         self.naturalHeight = naturalHeight
+        self.frameId = frameId
+        self.boundElements = boundElements
+        self.version = version
+        self.versionNonce = versionNonce
+        self.updated = updated
+        self.index = index
+        self.extraFields = extraFields
     }
 }
 
@@ -1005,6 +1546,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
     case text(TextElement)
     case frame(FrameElement)
     case image(ImageElement)
+    case unknown(UnknownElement)
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -1012,7 +1554,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
     }
 
     private enum ElementTypeKey: String, Codable {
-        case stroke, shape, arrow, text, frame, image
+        case stroke, shape, arrow, text, frame, image, unknown
     }
 
     public init(from decoder: Decoder) throws {
@@ -1031,6 +1573,8 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             self = .frame(try container.decode(FrameElement.self, forKey: .element))
         case .image:
             self = .image(try container.decode(ImageElement.self, forKey: .element))
+        case .unknown:
+            self = .unknown(try container.decode(UnknownElement.self, forKey: .element))
         }
     }
 
@@ -1055,6 +1599,9 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
         case .image(let element):
             try container.encode(ElementTypeKey.image, forKey: .type)
             try container.encode(element, forKey: .element)
+        case .unknown(let element):
+            try container.encode(ElementTypeKey.unknown, forKey: .type)
+            try container.encode(element, forKey: .element)
         }
     }
 
@@ -1066,6 +1613,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
         case .text: return .text
         case .frame: return .frame
         case .image: return .image
+        case .unknown: return .unknown
         }
     }
 
@@ -1088,6 +1636,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.id
             case .frame(let e): return e.id
             case .image(let e): return e.id
+            case .unknown(let e): return e.id
             }
         }
         set {
@@ -1098,6 +1647,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.id = newValue; self = .text(e)
             case .frame(var e): e.id = newValue; self = .frame(e)
             case .image(var e): e.id = newValue; self = .image(e)
+            case .unknown(var e): e.id = newValue; self = .unknown(e)
             }
         }
     }
@@ -1111,6 +1661,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.x
             case .frame(let e): return e.x
             case .image(let e): return e.x
+            case .unknown(let e): return e.x
             }
         }
         set {
@@ -1121,6 +1672,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.x = newValue; self = .text(e)
             case .frame(var e): e.x = newValue; self = .frame(e)
             case .image(var e): e.x = newValue; self = .image(e)
+            case .unknown(var e): e.x = newValue; self = .unknown(e)
             }
         }
     }
@@ -1134,6 +1686,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.y
             case .frame(let e): return e.y
             case .image(let e): return e.y
+            case .unknown(let e): return e.y
             }
         }
         set {
@@ -1144,6 +1697,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.y = newValue; self = .text(e)
             case .frame(var e): e.y = newValue; self = .frame(e)
             case .image(var e): e.y = newValue; self = .image(e)
+            case .unknown(var e): e.y = newValue; self = .unknown(e)
             }
         }
     }
@@ -1157,6 +1711,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.width
             case .frame(let e): return e.width
             case .image(let e): return e.width
+            case .unknown(let e): return e.width
             }
         }
         set {
@@ -1167,6 +1722,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.width = newValue; self = .text(e)
             case .frame(var e): e.width = newValue; self = .frame(e)
             case .image(var e): e.width = newValue; self = .image(e)
+            case .unknown(var e): e.width = newValue; self = .unknown(e)
             }
         }
     }
@@ -1180,6 +1736,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.height
             case .frame(let e): return e.height
             case .image(let e): return e.height
+            case .unknown(let e): return e.height
             }
         }
         set {
@@ -1190,6 +1747,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.height = newValue; self = .text(e)
             case .frame(var e): e.height = newValue; self = .frame(e)
             case .image(var e): e.height = newValue; self = .image(e)
+            case .unknown(var e): e.height = newValue; self = .unknown(e)
             }
         }
     }
@@ -1203,6 +1761,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.angle
             case .frame(let e): return e.angle
             case .image(let e): return e.angle
+            case .unknown(let e): return e.angle
             }
         }
         set {
@@ -1213,6 +1772,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.angle = newValue; self = .text(e)
             case .frame(var e): e.angle = newValue; self = .frame(e)
             case .image(var e): e.angle = newValue; self = .image(e)
+            case .unknown(var e): e.angle = newValue; self = .unknown(e)
             }
         }
     }
@@ -1226,6 +1786,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.strokeColor
             case .frame(let e): return e.strokeColor
             case .image(let e): return e.strokeColor
+            case .unknown(let e): return e.strokeColor
             }
         }
         set {
@@ -1236,6 +1797,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.strokeColor = newValue; self = .text(e)
             case .frame(var e): e.strokeColor = newValue; self = .frame(e)
             case .image(var e): e.strokeColor = newValue; self = .image(e)
+            case .unknown(var e): e.strokeColor = newValue; self = .unknown(e)
             }
         }
     }
@@ -1249,6 +1811,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.backgroundColor
             case .frame(let e): return e.backgroundColor
             case .image(let e): return e.backgroundColor
+            case .unknown(let e): return e.backgroundColor
             }
         }
         set {
@@ -1259,6 +1822,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.backgroundColor = newValue; self = .text(e)
             case .frame(var e): e.backgroundColor = newValue; self = .frame(e)
             case .image(var e): e.backgroundColor = newValue; self = .image(e)
+            case .unknown(var e): e.backgroundColor = newValue; self = .unknown(e)
             }
         }
     }
@@ -1272,6 +1836,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.opacity
             case .frame(let e): return e.opacity
             case .image(let e): return e.opacity
+            case .unknown(let e): return e.opacity
             }
         }
         set {
@@ -1282,6 +1847,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.opacity = newValue; self = .text(e)
             case .frame(var e): e.opacity = newValue; self = .frame(e)
             case .image(var e): e.opacity = newValue; self = .image(e)
+            case .unknown(var e): e.opacity = newValue; self = .unknown(e)
             }
         }
     }
@@ -1295,6 +1861,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.strokeWidth
             case .frame(let e): return e.strokeWidth
             case .image(let e): return e.strokeWidth
+            case .unknown(let e): return e.strokeWidth
             }
         }
         set {
@@ -1305,6 +1872,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.strokeWidth = newValue; self = .text(e)
             case .frame(var e): e.strokeWidth = newValue; self = .frame(e)
             case .image(var e): e.strokeWidth = newValue; self = .image(e)
+            case .unknown(var e): e.strokeWidth = newValue; self = .unknown(e)
             }
         }
     }
@@ -1318,6 +1886,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.roughness
             case .frame(let e): return e.roughness
             case .image(let e): return e.roughness
+            case .unknown(let e): return e.roughness
             }
         }
         set {
@@ -1328,6 +1897,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.roughness = newValue; self = .text(e)
             case .frame(var e): e.roughness = newValue; self = .frame(e)
             case .image(var e): e.roughness = newValue; self = .image(e)
+            case .unknown(var e): e.roughness = newValue; self = .unknown(e)
             }
         }
     }
@@ -1341,6 +1911,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.seed
             case .frame(let e): return e.seed
             case .image(let e): return e.seed
+            case .unknown(let e): return e.seed
             }
         }
         set {
@@ -1351,6 +1922,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.seed = newValue; self = .text(e)
             case .frame(var e): e.seed = newValue; self = .frame(e)
             case .image(var e): e.seed = newValue; self = .image(e)
+            case .unknown(var e): e.seed = newValue; self = .unknown(e)
             }
         }
     }
@@ -1364,6 +1936,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.groupIds
             case .frame(let e): return e.groupIds
             case .image(let e): return e.groupIds
+            case .unknown(let e): return e.groupIds
             }
         }
         set {
@@ -1374,6 +1947,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.groupIds = newValue; self = .text(e)
             case .frame(var e): e.groupIds = newValue; self = .frame(e)
             case .image(var e): e.groupIds = newValue; self = .image(e)
+            case .unknown(var e): e.groupIds = newValue; self = .unknown(e)
             }
         }
     }
@@ -1387,6 +1961,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.isDeleted
             case .frame(let e): return e.isDeleted
             case .image(let e): return e.isDeleted
+            case .unknown(let e): return e.isDeleted
             }
         }
         set {
@@ -1397,6 +1972,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.isDeleted = newValue; self = .text(e)
             case .frame(var e): e.isDeleted = newValue; self = .frame(e)
             case .image(var e): e.isDeleted = newValue; self = .image(e)
+            case .unknown(var e): e.isDeleted = newValue; self = .unknown(e)
             }
         }
     }
@@ -1410,6 +1986,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.locked
             case .frame(let e): return e.locked
             case .image(let e): return e.locked
+            case .unknown(let e): return e.locked
             }
         }
         set {
@@ -1420,6 +1997,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.locked = newValue; self = .text(e)
             case .frame(var e): e.locked = newValue; self = .frame(e)
             case .image(var e): e.locked = newValue; self = .image(e)
+            case .unknown(var e): e.locked = newValue; self = .unknown(e)
             }
         }
     }
@@ -1433,6 +2011,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(let e): return e.customData
             case .frame(let e): return e.customData
             case .image(let e): return e.customData
+            case .unknown(let e): return e.customData
             }
         }
         set {
@@ -1443,6 +2022,7 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             case .text(var e): e.customData = newValue; self = .text(e)
             case .frame(var e): e.customData = newValue; self = .frame(e)
             case .image(var e): e.customData = newValue; self = .image(e)
+            case .unknown(var e): e.customData = newValue; self = .unknown(e)
             }
         }
     }
@@ -1471,6 +2051,242 @@ public enum CanvasElement: Codable, Equatable, Hashable, Sendable, Identifiable 
             return Rect2D(x: e.x, y: e.y, width: e.width, height: e.height)
         case .image(let e):
             return Rect2D(x: e.x, y: e.y, width: e.width, height: e.height)
+        case .unknown(let e):
+            return Rect2D(x: e.x, y: e.y, width: e.width, height: e.height)
+        }
+    }
+
+    // MARK: - Excalidraw v2 shared metadata / style accessors
+
+    public var version: Int {
+        get {
+            switch self {
+            case .stroke(let e): return e.version
+            case .shape(let e): return e.version
+            case .arrow(let e): return e.version
+            case .text(let e): return e.version
+            case .frame(let e): return e.version
+            case .image(let e): return e.version
+            case .unknown(let e): return Int(e.raw["version"]?.numberValue ?? 1)
+            }
+        }
+        set {
+            switch self {
+            case .stroke(var e): e.version = newValue; self = .stroke(e)
+            case .shape(var e): e.version = newValue; self = .shape(e)
+            case .arrow(var e): e.version = newValue; self = .arrow(e)
+            case .text(var e): e.version = newValue; self = .text(e)
+            case .frame(var e): e.version = newValue; self = .frame(e)
+            case .image(var e): e.version = newValue; self = .image(e)
+            case .unknown(var e): e.raw["version"] = .number(Double(newValue)); self = .unknown(e)
+            }
+        }
+    }
+
+    public var versionNonce: Int {
+        get {
+            switch self {
+            case .stroke(let e): return e.versionNonce
+            case .shape(let e): return e.versionNonce
+            case .arrow(let e): return e.versionNonce
+            case .text(let e): return e.versionNonce
+            case .frame(let e): return e.versionNonce
+            case .image(let e): return e.versionNonce
+            case .unknown(let e): return Int(e.raw["versionNonce"]?.numberValue ?? 0)
+            }
+        }
+        set {
+            switch self {
+            case .stroke(var e): e.versionNonce = newValue; self = .stroke(e)
+            case .shape(var e): e.versionNonce = newValue; self = .shape(e)
+            case .arrow(var e): e.versionNonce = newValue; self = .arrow(e)
+            case .text(var e): e.versionNonce = newValue; self = .text(e)
+            case .frame(var e): e.versionNonce = newValue; self = .frame(e)
+            case .image(var e): e.versionNonce = newValue; self = .image(e)
+            case .unknown(var e): e.raw["versionNonce"] = .number(Double(newValue)); self = .unknown(e)
+            }
+        }
+    }
+
+    public var updated: Int {
+        get {
+            switch self {
+            case .stroke(let e): return e.updated
+            case .shape(let e): return e.updated
+            case .arrow(let e): return e.updated
+            case .text(let e): return e.updated
+            case .frame(let e): return e.updated
+            case .image(let e): return e.updated
+            case .unknown(let e): return Int(e.raw["updated"]?.numberValue ?? 0)
+            }
+        }
+        set {
+            switch self {
+            case .stroke(var e): e.updated = newValue; self = .stroke(e)
+            case .shape(var e): e.updated = newValue; self = .shape(e)
+            case .arrow(var e): e.updated = newValue; self = .arrow(e)
+            case .text(var e): e.updated = newValue; self = .text(e)
+            case .frame(var e): e.updated = newValue; self = .frame(e)
+            case .image(var e): e.updated = newValue; self = .image(e)
+            case .unknown(var e): e.raw["updated"] = .number(Double(newValue)); self = .unknown(e)
+            }
+        }
+    }
+
+    public var index: String? {
+        get {
+            switch self {
+            case .stroke(let e): return e.index
+            case .shape(let e): return e.index
+            case .arrow(let e): return e.index
+            case .text(let e): return e.index
+            case .frame(let e): return e.index
+            case .image(let e): return e.index
+            case .unknown(let e): return e.raw["index"]?.stringValue
+            }
+        }
+        set {
+            switch self {
+            case .stroke(var e): e.index = newValue; self = .stroke(e)
+            case .shape(var e): e.index = newValue; self = .shape(e)
+            case .arrow(var e): e.index = newValue; self = .arrow(e)
+            case .text(var e): e.index = newValue; self = .text(e)
+            case .frame(var e): e.index = newValue; self = .frame(e)
+            case .image(var e): e.index = newValue; self = .image(e)
+            case .unknown(var e): e.raw["index"] = newValue.map { .string($0) } ?? .null; self = .unknown(e)
+            }
+        }
+    }
+
+    public var frameId: String? {
+        get {
+            switch self {
+            case .stroke(let e): return e.frameId
+            case .shape(let e): return e.frameId
+            case .arrow(let e): return e.frameId
+            case .text(let e): return e.frameId
+            case .frame(let e): return e.frameId
+            case .image(let e): return e.frameId
+            case .unknown(let e): return e.raw["frameId"]?.stringValue
+            }
+        }
+        set {
+            switch self {
+            case .stroke(var e): e.frameId = newValue; self = .stroke(e)
+            case .shape(var e): e.frameId = newValue; self = .shape(e)
+            case .arrow(var e): e.frameId = newValue; self = .arrow(e)
+            case .text(var e): e.frameId = newValue; self = .text(e)
+            case .frame(var e): e.frameId = newValue; self = .frame(e)
+            case .image(var e): e.frameId = newValue; self = .image(e)
+            case .unknown(var e): e.raw["frameId"] = newValue.map { .string($0) } ?? .null; self = .unknown(e)
+            }
+        }
+    }
+
+    public var boundElements: [BoundElementRef]? {
+        get {
+            switch self {
+            case .stroke(let e): return e.boundElements
+            case .shape(let e): return e.boundElements
+            case .arrow(let e): return e.boundElements
+            case .text(let e): return e.boundElements
+            case .frame(let e): return e.boundElements
+            case .image(let e): return e.boundElements
+            case .unknown(_): return nil
+            }
+        }
+        set {
+            switch self {
+            case .stroke(var e): e.boundElements = newValue; self = .stroke(e)
+            case .shape(var e): e.boundElements = newValue; self = .shape(e)
+            case .arrow(var e): e.boundElements = newValue; self = .arrow(e)
+            case .text(var e): e.boundElements = newValue; self = .text(e)
+            case .frame(var e): e.boundElements = newValue; self = .frame(e)
+            case .image(var e): e.boundElements = newValue; self = .image(e)
+            case .unknown(let e): self = .unknown(e)
+            }
+        }
+    }
+
+    public var extraFields: [String: JSONValue] {
+        get {
+            switch self {
+            case .stroke(let e): return e.extraFields
+            case .shape(let e): return e.extraFields
+            case .arrow(let e): return e.extraFields
+            case .text(let e): return e.extraFields
+            case .frame(let e): return e.extraFields
+            case .image(let e): return e.extraFields
+            case .unknown(let e): return e.raw
+            }
+        }
+        set {
+            switch self {
+            case .stroke(var e): e.extraFields = newValue; self = .stroke(e)
+            case .shape(var e): e.extraFields = newValue; self = .shape(e)
+            case .arrow(var e): e.extraFields = newValue; self = .arrow(e)
+            case .text(var e): e.extraFields = newValue; self = .text(e)
+            case .frame(var e): e.extraFields = newValue; self = .frame(e)
+            case .image(var e): e.extraFields = newValue; self = .image(e)
+            case .unknown(var e): e.raw = newValue; self = .unknown(e)
+            }
+        }
+    }
+
+    public var roundness: Roundness? {
+        get {
+            switch self {
+            case .shape(let e): return e.roundness
+            case .arrow(let e): return e.roundness
+            default: return nil
+            }
+        }
+        set {
+            switch self {
+            case .shape(var e): e.roundness = newValue; self = .shape(e)
+            case .arrow(var e): e.roundness = newValue; self = .arrow(e)
+            default: break
+            }
+        }
+    }
+
+    public var fillStyle: ShapeFillStyle {
+        get {
+            if case .shape(let e) = self { return e.fillStyle }
+            if case .unknown(let e) = self,
+               let raw = e.raw["fillStyle"]?.stringValue,
+               let parsed = ShapeFillStyle(rawValue: raw)
+            {
+                return parsed
+            }
+            return .hachure
+        }
+        set {
+            if case .shape(var e) = self { e.fillStyle = newValue; self = .shape(e) }
+        }
+    }
+
+    public var strokeStyle: StrokeStyle {
+        get {
+            switch self {
+            case .shape(let e): return e.strokeStyle
+            case .arrow(let e): return e.strokeStyle
+            case .unknown(let e):
+                if let raw = e.raw["strokeStyle"]?.stringValue,
+                   let parsed = StrokeStyle(rawValue: raw)
+                {
+                    return parsed
+                }
+                return .solid
+            default: return .solid
+            }
+        }
+        set {
+            switch self {
+            case .shape(var e): e.strokeStyle = newValue; self = .shape(e)
+            case .arrow(var e): e.strokeStyle = newValue; self = .arrow(e)
+            default: break
+            }
         }
     }
 }
@@ -1558,6 +2374,12 @@ public struct BoardDocument: Codable, Equatable, Hashable, Sendable, Identifiabl
     public var elements: [CanvasElement]
     /// Forward-compatible bag for Excalidraw `appState` fields not yet modeled.
     public var appState: [String: JSONValue]
+    /// Embedded binary files referenced by `ImageElement.fileId`.
+    public var files: [String: ExcalidrawEmbeddedFile]
+    /// Top-level Excalidraw `source` URL.
+    public var source: String
+    /// Forward-compatible bag for unrecognized top-level document fields.
+    public var extraFields: [String: JSONValue]
     public var createdAt: Date
     public var modifiedAt: Date
 
@@ -1566,6 +2388,9 @@ public struct BoardDocument: Codable, Equatable, Hashable, Sendable, Identifiabl
         title: String = "Untitled Board",
         elements: [CanvasElement] = [],
         appState: [String: JSONValue] = [:],
+        files: [String: ExcalidrawEmbeddedFile] = [:],
+        source: String = "https://inkdraw.app",
+        extraFields: [String: JSONValue] = [:],
         createdAt: Date = Date(),
         modifiedAt: Date = Date()
     ) {
@@ -1573,6 +2398,9 @@ public struct BoardDocument: Codable, Equatable, Hashable, Sendable, Identifiabl
         self.title = title
         self.elements = elements
         self.appState = appState
+        self.files = files
+        self.source = source
+        self.extraFields = extraFields
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
     }

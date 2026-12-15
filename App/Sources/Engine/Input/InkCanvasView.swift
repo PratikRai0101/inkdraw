@@ -3,43 +3,69 @@ import MetalKit
 import SwiftUI
 import InkCore
 
-/// Edge-to-edge 120Hz canvas view with 240Hz coalesced Apple Pencil input,
-/// predicted-touch tails, estimated-property refinement, Smart Pencil-First
-/// routing, finger pan/pinch gestures, two/three-finger tap undo/redo, and
-/// Pencil 2 double-tap tool switching.
-final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
+/// Edge-to-edge 120Hz canvas view with coalesced Apple Pencil input,
+/// Smart Pencil-First routing, two/three-finger tap undo/redo, M2 Apple Pencil
+/// Hover, draw-and-hold shape snapping, full diagramming tools, and idle GPU
+/// frame gating.
+final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
 
-    private enum DrawingOperation {
-        case pen(PenPreset)
-        case eraser(EraserMode)
+    private enum Interaction {
+        case pen(preset: PenPreset)
+        case eraser(mode: EraserMode)
+        case lasso
+        case shape(kind: ShapeKind, startWorld: Point2D)
+        case arrow(startWorld: Point2D)
+        case laser
+        case textTap(startScreen: CGPoint, moved: Bool)
+        case selectPressed(startWorld: Point2D, startScreen: CGPoint)
+        case selectMoving(startWorld: Point2D)
+        case selectMarquee(startWorld: Point2D, started: Bool)
+        case transformResize(handle: ResizeHandle)
+        case transformRotate(pivot: Point2D, startAngle: Double)
+    }
+
+    private enum SelectionHandleHit {
+        case resize(ResizeHandle)
+        case rotate(pivot: Point2D, startAngle: Double)
     }
 
     private(set) var renderer: MetalCanvasRenderer?
     private weak var viewModel: CanvasViewModel?
     private var displayLink: CADisplayLink?
     private var pencilInteraction: UIPencilInteraction?
+    private var hoverRecognizer: UIHoverGestureRecognizer?
+    private var doubleTapRecognizer: UITapGestureRecognizer?
 
-    // MARK: Active drawing state (Pencil, or finger when finger drawing is on)
+    // MARK: Primary interaction state (Pencil or finger)
 
-    private var activeDrawingTouch: UITouch?
-    private var drawingOperation: DrawingOperation?
+    private var activePrimaryTouch: UITouch?
+    private var interaction: Interaction?
+    private var primaryHasMoved = false
+    private var primaryStartTimestamp: TimeInterval = 0
+    private var primaryLastScreenLocation: CGPoint = .zero
+
+    // Pen state
     private var realStrokePoints: [StrokePoint] = []
     private var predictedStrokePoints: [StrokePoint] = []
     private var estimationIndexToPointIndex: [Int: Int] = [:]
     private var lastRealTimestamp: TimeInterval = 0
     private var lastRealLocation: CGPoint = .zero
+    private var lastPenMoveTimestamp: TimeInterval = 0
+    private var lastPenScreenLocation: CGPoint = .zero
+
+    // Eraser / lasso / preview state
     private var eraserLastWorldPoint: Point2D?
-    private var activeTouchStartTimestamp: TimeInterval = 0
-    private var activeTouchAccumulatedDistance: CGFloat = 0
-    private var activeTouchLastLocation: CGPoint = .zero
+    private var lassoPoints: [Point2D] = []
+    private var previewSeed: UInt32 = 1
 
     // MARK: Pencil / direct touch tracking
 
     private var pencilTouch: UITouch?
-
-    // MARK: Direct finger gestures
-
     private var directTouches: [ObjectIdentifier: UITouch] = [:]
+    private var directPrimaryTouch: UITouch?
+
+    // MARK: Direct finger gestures (camera pan/pinch + 2/3 finger taps)
+
     private var gestureActive = false
     private var gestureStartedAt: TimeInterval = 0
     private var gestureMaxTouchCount = 0
@@ -49,6 +75,13 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
     private var gestureAccumulatedMovement: CGFloat = 0
     private var gestureAccumulatedScaleDelta: CGFloat = 0
     private var cameraGestureActive = false
+
+    // MARK: Idle GPU frame gating
+
+    private var pendingRedraw = true
+    private var lastSeenSceneRevision = -1
+    private var lastSeenOverlayRevision = -1
+    private var lastSeenCamera = Camera2D()
 
     // MARK: - Init
 
@@ -80,6 +113,27 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
         interaction.delegate = self
         addInteraction(interaction)
         pencilInteraction = interaction
+
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        hover.delegate = self
+        hover.allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.pencil.rawValue),
+            NSNumber(value: UITouch.TouchType.direct.rawValue),
+        ]
+        addGestureRecognizer(hover)
+        hoverRecognizer = hover
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.cancelsTouchesInView = false
+        doubleTap.delaysTouchesEnded = false
+        doubleTap.delegate = self
+        doubleTap.allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.direct.rawValue),
+            NSNumber(value: UITouch.TouchType.pencil.rawValue),
+        ]
+        addGestureRecognizer(doubleTap)
+        doubleTapRecognizer = doubleTap
     }
 
     /// Connects the view to its main-actor view model and renderer.
@@ -92,7 +146,11 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
         } else {
             renderer?.viewModel = viewModel
         }
+        renderer?.onNeedsRedraw = { [weak self] in
+            self?.pendingRedraw = true
+        }
         startDisplayLinkIfNeeded()
+        pendingRedraw = true
         setNeedsLayout()
     }
 
@@ -102,6 +160,7 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
         super.didMoveToWindow()
         if window != nil {
             startDisplayLinkIfNeeded()
+            pendingRedraw = true
             setNeedsLayout()
         } else {
             stopDisplayLink()
@@ -128,15 +187,113 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
     }
 
     @objc private func handleDisplayLink(_ link: CADisplayLink) {
-        guard window != nil, renderer != nil else { return }
+        guard window != nil, renderer != nil, let viewModel else { return }
+        let now = CACurrentMediaTime()
+
+        checkHoldSnap(now: now)
+        let laserActive = viewModel.pruneLaserTrail(now: now)
+
+        let sceneRevision = viewModel.revision
+        let overlayRevision = viewModel.overlayRevision
+        let camera = viewModel.camera
+
+        var shouldDraw = pendingRedraw
+        if sceneRevision != lastSeenSceneRevision
+            || overlayRevision != lastSeenOverlayRevision
+            || camera != lastSeenCamera
+        {
+            shouldDraw = true
+        }
+        if activePrimaryTouch != nil
+            || interaction != nil
+            || gestureActive
+            || cameraGestureActive
+            || viewModel.shapePreview != nil
+            || laserActive
+            || renderer?.liveStroke != nil
+        {
+            shouldDraw = true
+        }
+
+        guard shouldDraw else { return }
+        pendingRedraw = false
+        lastSeenSceneRevision = sceneRevision
+        lastSeenOverlayRevision = overlayRevision
+        lastSeenCamera = camera
         draw()
     }
 
     // MARK: - Pencil interaction
 
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
-        guard activeDrawingTouch == nil else { return }
+        guard activePrimaryTouch == nil else { return }
         viewModel?.togglePencilDoubleTap()
+    }
+
+    // MARK: - Gesture recognizers
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
+        guard let viewModel else { return }
+        switch recognizer.state {
+        case .began, .changed:
+            let screen = recognizer.location(in: self)
+            let world = worldPoint(from: screen)
+            let zoom = max(viewModel.camera.zoom, 0.0001)
+            let radiusScreen: Double
+            switch viewModel.activeTool {
+            case .pen, .highlighter:
+                radiusScreen = max(viewModel.currentWidth * 0.5 * zoom, 3)
+            case .eraser:
+                radiusScreen = Double(viewModel.eraserScreenRadius)
+            case .laser:
+                radiusScreen = 5
+            default:
+                radiusScreen = 0
+            }
+            viewModel.setHoverState(
+                CanvasViewModel.HoverState(
+                    worldPoint: world,
+                    tool: viewModel.activeTool,
+                    radiusScreen: radiusScreen
+                )
+            )
+            if viewModel.activeTool == .arrow, !isArrowDragging {
+                viewModel.setSnapTargets(
+                    ShapeSnapper.snapTargets(
+                        near: world,
+                        among: viewModel.elements,
+                        snapRadius: viewModel.snapRadiusWorld * 1.4
+                    )
+                )
+            }
+        case .ended, .cancelled:
+            viewModel.setHoverState(nil)
+            if viewModel.activeTool == .arrow, !isArrowDragging {
+                viewModel.setSnapTargets([])
+            }
+        default:
+            break
+        }
+    }
+
+    private var isArrowDragging: Bool {
+        if case .arrow = interaction { return true }
+        return false
+    }
+
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended, let viewModel, viewModel.textEditing == nil else { return }
+        let screen = recognizer.location(in: self)
+        let world = worldPoint(from: screen)
+        viewModel.beginTextEditingForDoubleTap(at: world)
+        pendingRedraw = true
     }
 
     // MARK: - Coordinate & sample helpers
@@ -203,8 +360,8 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
         super.touchesMoved(touches, with: event)
         guard viewModel != nil else { return }
         for touch in touches where touch.type == .pencil {
-            if activeDrawingTouch === touch {
-                processActiveTouch(touch, event: event, isEnding: false)
+            if activePrimaryTouch === touch {
+                handlePrimaryMoved(touch, event: event)
             }
         }
         for touch in touches where touch.type != .pencil {
@@ -225,9 +382,7 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
     /// Force/altitude refinement for estimated touch properties.
     override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
         super.touchesEstimatedPropertiesUpdated(touches)
-        guard let operation = drawingOperation else { return }
-        guard case .pen = operation else { return }
-
+        guard case .pen? = interaction else { return }
         var didChange = false
         for touch in touches {
             guard let updateIndex = touch.estimationUpdateIndex?.intValue else { continue }
@@ -249,45 +404,48 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
         }
     }
 
-    // MARK: - Pencil began / direct began
+    // MARK: - Pencil / direct began
 
     private func handlePencilBegan(_ touch: UITouch, event: UIEvent?) {
-        guard let viewModel else { return }
+        guard viewModel != nil else { return }
         if pencilTouch == nil {
             pencilTouch = touch
         }
-        // Pencil preempts finger drawing or finger gestures.
-        if !directTouches.isEmpty || (activeDrawingTouch != nil && activeDrawingTouch?.type != .pencil) {
+        if !directTouches.isEmpty || directPrimaryTouch != nil {
             abandonDirectInteraction()
         }
-        guard activeDrawingTouch == nil else { return }
-        _ = viewModel
-        beginDrawing(with: touch, event: event)
+        guard activePrimaryTouch == nil else { return }
+        beginPrimaryInteraction(touch: touch, event: event)
     }
 
     private func handleDirectTouchBegan(_ touch: UITouch, event: UIEvent?) {
-        guard let viewModel else { return }
+        guard viewModel != nil else { return }
         // Hardware palm rejection: direct touches never draw or pan while Pencil is active.
-        if pencilTouch != nil || activeDrawingTouch?.type == .pencil {
+        if pencilTouch != nil || activePrimaryTouch?.type == .pencil {
             return
         }
 
         let id = ObjectIdentifier(touch)
         directTouches[id] = touch
 
-        // Finger drawing on simulator / no-pencil testing.
-        if viewModel.allowsFingerDrawing, directTouches.count == 1, activeDrawingTouch == nil {
-            beginDrawing(with: touch, event: event)
+        if directTouches.count == 1 {
+            if shouldDirectInteract(touch: touch) {
+                directPrimaryTouch = touch
+                beginPrimaryInteraction(touch: touch, event: event)
+            } else {
+                beginFingerGestureTracking(with: touch, maxTouchCount: 1, alreadyMoved: false)
+            }
             return
         }
 
-        // A second finger arrived while a finger stroke/erase was in progress:
-        // discard the live finger stroke and transition to a two-finger gesture.
-        // If the first finger barely moved, allow a quick two-finger tap to undo.
-        if activeDrawingTouch != nil, activeDrawingTouch?.type != .pencil {
-            let alreadyMoved = activeTouchAccumulatedDistance > 8
-            let startedAt = activeTouchStartTimestamp
-            cancelActiveDrawing()
+        // A second finger arrived while a direct primary interaction was active:
+        // cancel it and transition to a camera gesture (or two-finger tap undo).
+        if let primary = directPrimaryTouch {
+            let alreadyMoved = primaryHasMoved
+            let startedAt = primaryStartTimestamp
+            cancelPrimaryInteraction()
+            directPrimaryTouch = nil
+            _ = primary
             beginFingerGestureTracking(
                 with: touch,
                 maxTouchCount: max(2, directTouches.count),
@@ -297,9 +455,7 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
             return
         }
 
-        if directTouches.count == 1 {
-            beginFingerGestureTracking(with: touch, maxTouchCount: 1, alreadyMoved: false)
-        } else if gestureActive {
+        if gestureActive {
             gestureMaxTouchCount = max(gestureMaxTouchCount, directTouches.count)
             refreshGestureBaselines()
         } else {
@@ -307,26 +463,30 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
         }
     }
 
+    private func shouldDirectInteract(touch: UITouch) -> Bool {
+        guard let viewModel else { return false }
+        if viewModel.activeTool.isSelectionTool {
+            return true
+        }
+        if viewModel.hasSelection {
+            let screen = touch.location(in: self)
+            if let bounds = viewModel.selectionBounds, selectionHandleHit(at: screen, bounds: bounds) != nil {
+                return true
+            }
+        }
+        return viewModel.allowsFingerDrawing
+    }
+
     private func handleDirectTouchMoved(_ touch: UITouch, event: UIEvent?) {
         guard let viewModel else { return }
-        if activeDrawingTouch === touch {
-            let location = touch.location(in: self)
-            let step = hypot(
-                location.x - activeTouchLastLocation.x,
-                location.y - activeTouchLastLocation.y
-            )
-            if step < 1000 {
-                activeTouchAccumulatedDistance += step
-            }
-            activeTouchLastLocation = location
-            processActiveTouch(touch, event: event, isEnding: false)
+        if directPrimaryTouch === touch {
+            handlePrimaryMoved(touch, event: event)
             return
         }
         guard gestureActive, directTouches[ObjectIdentifier(touch)] != nil else { return }
 
         let count = directTouches.count
         let centroid = centroidOfDirectTouches()
-
         let deltaX = centroid.x - gestureLastCentroid.x
         let deltaY = centroid.y - gestureLastCentroid.y
 
@@ -345,7 +505,6 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
         }
 
         gestureAccumulatedMovement += hypot(deltaX, deltaY)
-
         if !gestureHasMoved {
             if gestureAccumulatedMovement > 8 || abs(gestureAccumulatedScaleDelta) > 0.03 {
                 gestureHasMoved = true
@@ -365,7 +524,6 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
                 )
             }
         }
-
         gestureLastCentroid = centroid
     }
 
@@ -373,8 +531,8 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
         guard viewModel != nil else { return }
 
         for touch in touches where touch.type == .pencil {
-            if activeDrawingTouch === touch {
-                finishActiveDrawing(touch, event: event, cancelled: cancelled)
+            if activePrimaryTouch === touch {
+                handlePrimaryEnded(touch, event: event, cancelled: cancelled)
             }
             if pencilTouch === touch {
                 pencilTouch = nil
@@ -385,8 +543,9 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
             let id = ObjectIdentifier(touch)
             guard directTouches.removeValue(forKey: id) != nil else { continue }
 
-            if activeDrawingTouch === touch {
-                finishActiveDrawing(touch, event: event, cancelled: cancelled)
+            if directPrimaryTouch === touch {
+                handlePrimaryEnded(touch, event: event, cancelled: cancelled)
+                directPrimaryTouch = nil
             }
 
             if directTouches.isEmpty {
@@ -490,71 +649,544 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
         guard cameraGestureActive else { return }
         cameraGestureActive = false
         renderer?.endCameraInteraction()
+        pendingRedraw = true
     }
 
     private func abandonDirectInteraction() {
-        if activeDrawingTouch != nil, activeDrawingTouch?.type != .pencil {
-            cancelActiveDrawing()
+        if directPrimaryTouch != nil {
+            cancelPrimaryInteraction()
+            directPrimaryTouch = nil
         }
         directTouches.removeAll()
         endCameraGestureIfNeeded()
         resetGestureState()
     }
 
-    // MARK: - Drawing / erasing
+    // MARK: - Primary interaction lifecycle
 
-    private func beginDrawing(with touch: UITouch, event: UIEvent?) {
-        guard let viewModel, activeDrawingTouch == nil else { return }
-
-        activeDrawingTouch = touch
+    private func beginPrimaryInteraction(touch: UITouch, event: UIEvent?) {
+        guard let viewModel, activePrimaryTouch == nil else { return }
+        activePrimaryTouch = touch
+        primaryHasMoved = false
+        primaryStartTimestamp = touch.timestamp
+        let screen = touch.location(in: self)
+        primaryLastScreenLocation = screen
         realStrokePoints.removeAll(keepingCapacity: true)
         predictedStrokePoints.removeAll(keepingCapacity: true)
         estimationIndexToPointIndex.removeAll(keepingCapacity: true)
         eraserLastWorldPoint = nil
         lastRealTimestamp = Double(touch.timestamp)
-        lastRealLocation = touch.location(in: self)
-        activeTouchStartTimestamp = touch.timestamp
-        activeTouchAccumulatedDistance = 0
-        activeTouchLastLocation = lastRealLocation
+        lastRealLocation = screen
+        lassoPoints.removeAll(keepingCapacity: true)
+        previewSeed = UInt32.random(in: 1...UInt32.max)
 
         switch viewModel.activeTool {
         case .pen, .highlighter:
             let preset = viewModel.currentPenPreset
-            drawingOperation = .pen(preset)
+            interaction = .pen(preset: preset)
             let initial = makeStrokePoint(touch: touch, fallbackPressure: 0.5)
             realStrokePoints = [initial]
             if let updateIndex = touch.estimationUpdateIndex?.intValue {
                 estimationIndexToPointIndex[updateIndex] = 0
             }
+            lastPenMoveTimestamp = CACurrentMediaTime()
+            lastPenScreenLocation = screen
             updatePredictedTail(for: touch, event: event)
             updateLiveStrokeRendering()
 
         case .eraser:
             let mode = viewModel.eraserMode
-            drawingOperation = .eraser(mode)
+            interaction = .eraser(mode: mode)
             viewModel.beginInteractiveErase(mode: mode)
-            let world = worldPoint(from: lastRealLocation)
+            let world = worldPoint(from: screen)
             let radius = eraserRadiusWorld(for: mode)
             viewModel.erase(at: world, radius: radius, mode: mode)
             eraserLastWorldPoint = world
             renderer?.liveStroke = nil
+
+        case .shape(let kind):
+            let world = worldPoint(from: screen)
+            interaction = .shape(kind: kind, startWorld: world)
+            viewModel.setShapePreview(nil)
+            viewModel.setSnapTargets([])
+            renderer?.liveStroke = nil
+
+        case .arrow:
+            let world = worldPoint(from: screen)
+            interaction = .arrow(startWorld: world)
+            viewModel.setShapePreview(nil)
+            viewModel.setSnapTargets(
+                ShapeSnapper.snapTargets(
+                    near: world,
+                    among: viewModel.elements,
+                    snapRadius: viewModel.snapRadiusWorld
+                )
+            )
+            renderer?.liveStroke = nil
+
+        case .laser:
+            interaction = .laser
+            let world = worldPoint(from: screen)
+            viewModel.appendLaserSample(world, timestamp: CACurrentMediaTime())
+            renderer?.liveStroke = nil
+
+        case .text:
+            interaction = .textTap(startScreen: screen, moved: false)
+            renderer?.liveStroke = nil
+
+        case .select:
+            beginSelectInteraction(touch: touch)
+            renderer?.liveStroke = nil
+
+        case .lasso:
+            let world = worldPoint(from: screen)
+            interaction = .lasso
+            lassoPoints = [world]
+            viewModel.setLassoPath(lassoPoints)
+            renderer?.liveStroke = nil
         }
+        pendingRedraw = true
+    }
+
+    private func handlePrimaryMoved(_ touch: UITouch, event: UIEvent?) {
+        guard let viewModel else { return }
+        let screen = touch.location(in: self)
+        if hypot(screen.x - primaryLastScreenLocation.x, screen.y - primaryLastScreenLocation.y) > 2 {
+            primaryHasMoved = true
+            primaryLastScreenLocation = screen
+        }
+        guard let current = interaction else { return }
+
+        switch current {
+        case .pen:
+            processPenTouch(touch, event: event, isEnding: false)
+        case .eraser(let mode):
+            processEraserTouch(touch, event: event, mode: mode, isEnding: false)
+        case .shape(let kind, let start):
+            let world = worldPoint(from: screen)
+            if let preview = makeShapePreview(kind: kind, start: start, end: world) {
+                viewModel.setShapePreview(.shape(preview))
+            }
+        case .arrow(let start):
+            let world = worldPoint(from: screen)
+            if let preview = makeArrowPreview(start: start, end: world) {
+                viewModel.setShapePreview(.arrow(preview))
+            }
+        case .laser:
+            let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
+            for sample in coalesced {
+                let world = worldPoint(from: sample.location(in: self))
+                if let last = viewModel.laserTrail.last,
+                   last.point.distance(to: world) < 0.5 / max(viewModel.camera.zoom, 0.0001)
+                {
+                    continue
+                }
+                viewModel.appendLaserSample(world, timestamp: CACurrentMediaTime())
+            }
+        case .lasso:
+            let world = worldPoint(from: screen)
+            let minDistance = 2.0 / max(viewModel.camera.zoom, 0.0001)
+            if let last = lassoPoints.last, last.distance(to: world) < minDistance { return }
+            lassoPoints.append(world)
+            viewModel.setLassoPath(lassoPoints)
+        case .selectPressed(let start, let startScreen):
+            if viewModel.selectedElementsLocked { return }
+            let distance = hypot(screen.x - startScreen.x, screen.y - startScreen.y)
+            if distance > 3 {
+                viewModel.beginTransform(name: "Move")
+                interaction = .selectMoving(startWorld: start)
+                let world = worldPoint(from: screen)
+                viewModel.applyLiveTranslate(by: world - start)
+            }
+        case .selectMoving(let start):
+            let world = worldPoint(from: screen)
+            viewModel.applyLiveTranslate(by: world - start)
+        case .selectMarquee(let start, let started):
+            let world = worldPoint(from: screen)
+            let distance = start.distance(to: world) * max(viewModel.camera.zoom, 0.0001)
+            if !started && distance > 3 {
+                interaction = .selectMarquee(startWorld: start, started: true)
+            }
+            if started || distance > 3 {
+                let rect = normalizedRect(from: start, to: world)
+                viewModel.setMarqueeRect(rect)
+            }
+        case .transformResize(let handle):
+            let world = worldPoint(from: screen)
+            viewModel.applyLiveResize(handle: handle, to: world, keepAspect: false)
+        case .transformRotate(let pivot, let startAngle):
+            let world = worldPoint(from: screen)
+            let current = atan2(world.y - pivot.y, world.x - pivot.x)
+            var delta = current - startAngle
+            while delta > .pi { delta -= .pi * 2 }
+            while delta < -.pi { delta += .pi * 2 }
+            viewModel.applyLiveRotate(angleDelta: delta, around: pivot)
+        case .textTap(let startScreen, let moved):
+            let distance = hypot(screen.x - startScreen.x, screen.y - startScreen.y)
+            if !moved && distance > 5 {
+                interaction = .textTap(startScreen: startScreen, moved: true)
+            }
+        }
+        viewModelDidChange()
+    }
+
+    private func handlePrimaryEnded(_ touch: UITouch, event: UIEvent?, cancelled: Bool) {
+        guard let viewModel else {
+            resetPrimaryInteraction()
+            return
+        }
+        let screen = touch.location(in: self)
+        let world = worldPoint(from: screen)
+
+        switch interaction {
+        case .pen(let preset):
+            if cancelled {
+                break
+            }
+            if let preview = viewModel.shapePreview {
+                viewModel.setShapePreview(nil)
+                renderer?.liveStroke = nil
+                if case .arrow(let snappedArrow) = preview {
+                    viewModel.commitArrow(snappedArrow, selectAfter: true)
+                } else {
+                    viewModel.commitElement(preview, name: "Snap Shape", selectAfter: true)
+                }
+            } else {
+                processPenTouch(touch, event: event, isEnding: true)
+                if !realStrokePoints.isEmpty {
+                    let stroke = StrokeElement(
+                        points: realStrokePoints,
+                        penStyle: preset.style,
+                        strokeColor: preset.colorHex,
+                        strokeWidth: preset.width,
+                        opacity: preset.opacity
+                    )
+                    viewModel.commitStroke(stroke)
+                }
+            }
+
+        case .eraser(let mode):
+            if !cancelled {
+                processEraserTouch(touch, event: event, mode: mode, isEnding: true)
+            }
+            viewModel.endInteractiveErase()
+
+        case .shape(let kind, let start):
+            viewModel.setShapePreview(nil)
+            if !cancelled, let shape = makeShapePreview(kind: kind, start: start, end: world) {
+                viewModel.commitShape(shape, selectAfter: true)
+            }
+
+        case .arrow:
+            if let preview = viewModel.shapePreview {
+                viewModel.setShapePreview(nil)
+                if !cancelled, case .arrow(let arrow) = preview {
+                    viewModel.commitArrow(arrow, selectAfter: true)
+                }
+            }
+            viewModel.setSnapTargets([])
+
+        case .laser:
+            break
+
+        case .textTap(let startScreen, let moved):
+            let distance = hypot(screen.x - startScreen.x, screen.y - startScreen.y)
+            if !cancelled, !moved, distance <= 5 {
+                viewModel.beginFreeText(at: world)
+            }
+
+        case .lasso:
+            viewModel.setLassoPath([])
+            if !cancelled, lassoPoints.count >= 3 {
+                let ids = SelectionEngine.lassoSelect(polygon: lassoPoints, elements: viewModel.elements)
+                viewModel.setSelection(ids, expandGroups: false)
+            }
+            lassoPoints.removeAll(keepingCapacity: true)
+
+        case .selectPressed:
+            break
+
+        case .selectMoving:
+            viewModel.endTransform()
+
+        case .selectMarquee(let start, let started):
+            if cancelled {
+                viewModel.setMarqueeRect(nil)
+                break
+            }
+            let distance = start.distance(to: world) * max(viewModel.camera.zoom, 0.0001)
+            if started || distance > 3 {
+                let rect = normalizedRect(from: start, to: world)
+                viewModel.setMarqueeRect(nil)
+                let ids = SelectionEngine.boxSelect(rect: rect, elements: viewModel.elements)
+                viewModel.setSelection(ids, expandGroups: false)
+            } else {
+                viewModel.setMarqueeRect(nil)
+            }
+
+        case .transformResize, .transformRotate:
+            if cancelled {
+                viewModel.cancelTransform()
+            } else {
+                viewModel.endTransform()
+            }
+
+        case nil:
+            break
+        }
+
+        resetPrimaryInteraction()
+        viewModelDidChange()
+    }
+
+    private func cancelPrimaryInteraction() {
+        guard let viewModel else {
+            resetPrimaryInteraction()
+            return
+        }
+        switch interaction {
+        case .eraser:
+            viewModel.endInteractiveErase()
+        case .selectMoving, .transformResize, .transformRotate:
+            viewModel.cancelTransform()
+        case .selectMarquee:
+            viewModel.setMarqueeRect(nil)
+        case .lasso:
+            viewModel.setLassoPath([])
+            lassoPoints.removeAll()
+        case .arrow:
+            viewModel.setSnapTargets([])
+        default:
+            break
+        }
+        resetPrimaryInteraction()
+    }
+
+    private func resetPrimaryInteraction() {
+        activePrimaryTouch = nil
+        interaction = nil
+        realStrokePoints.removeAll(keepingCapacity: true)
+        predictedStrokePoints.removeAll(keepingCapacity: true)
+        estimationIndexToPointIndex.removeAll(keepingCapacity: true)
+        eraserLastWorldPoint = nil
+        lastRealTimestamp = 0
+        lastRealLocation = .zero
+        lastPenMoveTimestamp = 0
+        lastPenScreenLocation = .zero
+        lassoPoints.removeAll(keepingCapacity: true)
+        renderer?.liveStroke = nil
+        viewModel?.setShapePreview(nil)
+        viewModel?.setMarqueeRect(nil)
+        viewModel?.setLassoPath([])
+    }
+
+    private func viewModelDidChange() {
+        pendingRedraw = true
+    }
+
+    // MARK: - Select & lasso interactions
+
+    private func selectionHandleHit(at screen: CGPoint, bounds: Rect2D) -> SelectionHandleHit? {
+        guard let viewModel, !viewModel.selectedElementsLocked else { return nil }
+        let camera = viewModel.camera
+        let zoom = max(camera.zoom, 0.0001)
+
+        let rotationWorld = SelectionEngine.rotationHandlePosition(for: bounds, offset: 30.0 / zoom)
+        let rotationScreen = camera.worldToScreen(rotationWorld)
+        if hypot(rotationScreen.x - Double(screen.x), rotationScreen.y - Double(screen.y)) <= 16 {
+            let center = bounds.center
+            let world = worldPoint(from: screen)
+            let startAngle = atan2(world.y - center.y, world.x - center.x)
+            return .rotate(pivot: center, startAngle: startAngle)
+        }
+
+        for (handle, worldPosition) in SelectionEngine.handlePositions(for: bounds) {
+            let screenPosition = camera.worldToScreen(worldPosition)
+            if hypot(screenPosition.x - Double(screen.x), screenPosition.y - Double(screen.y)) <= 14 {
+                return .resize(handle)
+            }
+        }
+        return nil
+    }
+
+    private func beginSelectInteraction(touch: UITouch) {
+        guard let viewModel else { return }
+        let screen = touch.location(in: self)
+        let world = worldPoint(from: screen)
+        let zoom = max(viewModel.camera.zoom, 0.0001)
+
+        if viewModel.textEditing == nil,
+           let bounds = viewModel.selectionBounds,
+           let hit = selectionHandleHit(at: screen, bounds: bounds)
+        {
+            switch hit {
+            case .resize(let handle):
+                viewModel.beginTransform(name: "Resize")
+                interaction = .transformResize(handle: handle)
+            case .rotate(let pivot, let startAngle):
+                viewModel.beginTransform(name: "Rotate")
+                interaction = .transformRotate(pivot: pivot, startAngle: startAngle)
+            }
+            return
+        }
+
+        if let hitID = viewModel.hitTestElement(at: world, tolerance: 10 / zoom) {
+            viewModel.selectElement(hitID)
+            interaction = .selectPressed(startWorld: world, startScreen: screen)
+        } else {
+            viewModel.clearSelection()
+            interaction = .selectMarquee(startWorld: world, started: false)
+        }
+        pendingRedraw = true
+    }
+
+    private func normalizedRect(from start: Point2D, to end: Point2D) -> Rect2D {
+        let minX = min(start.x, end.x)
+        let maxX = max(start.x, end.x)
+        let minY = min(start.y, end.y)
+        let maxY = max(start.y, end.y)
+        return Rect2D(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    // MARK: - Shape & arrow previews
+
+    private func makeShapePreview(kind: ShapeKind, start: Point2D, end: Point2D) -> ShapeElement? {
+        guard let viewModel else { return nil }
+        let minX = min(start.x, end.x)
+        let maxX = max(start.x, end.x)
+        let minY = min(start.y, end.y)
+        let maxY = max(start.y, end.y)
+        let width = maxX - minX
+        let height = maxY - minY
+        guard width >= 1 || height >= 1 else { return nil }
+        let localStart = Point2D(x: start.x - minX, y: start.y - minY)
+        let localEnd = Point2D(x: end.x - minX, y: end.y - minY)
+        return ShapeElement(
+            x: minX,
+            y: minY,
+            width: width,
+            height: height,
+            strokeColor: viewModel.selectedColorHex,
+            backgroundColor: viewModel.defaultFillColor,
+            opacity: 1,
+            strokeWidth: viewModel.currentWidth,
+            roughness: viewModel.effectiveRoughness,
+            seed: previewSeed,
+            shapeKind: kind,
+            fillStyle: viewModel.defaultFillStyle,
+            strokeStyle: viewModel.defaultStrokeStyle,
+            cornerRadius: 0,
+            points: kind == .line ? [localStart, localEnd] : [],
+            roundness: (kind == .rectangle && viewModel.cornerRounded) ? .adaptive : nil
+        )
+    }
+
+    private func makeArrowPreview(start: Point2D, end: Point2D) -> ArrowElement? {
+        guard let viewModel else { return nil }
+        guard start.distance(to: end) >= 2 else { return nil }
+        let bounds = Rect2D.bounding([start, end])
+        var arrow = ArrowElement(
+            x: bounds.minX,
+            y: bounds.minY,
+            width: bounds.width,
+            height: bounds.height,
+            strokeColor: viewModel.selectedColorHex,
+            backgroundColor: "transparent",
+            opacity: 1,
+            strokeWidth: viewModel.currentWidth,
+            roughness: viewModel.effectiveRoughness,
+            seed: previewSeed,
+            points: [
+                Point2D(x: start.x - bounds.minX, y: start.y - bounds.minY),
+                Point2D(x: end.x - bounds.minX, y: end.y - bounds.minY),
+            ],
+            strokeStyle: viewModel.defaultStrokeStyle,
+            elbowed: viewModel.arrowRoutingStyle == .elbowed,
+            arrowheadStartStyle: viewModel.arrowStartStyle,
+            arrowheadEndStyle: viewModel.arrowEndStyle,
+            roundness: viewModel.arrowRoutingStyle == .curved ? Roundness(type: 2, value: nil) : nil
+        )
+        arrow.routingStyle = viewModel.arrowRoutingStyle
+
+        let snapRadius = viewModel.snapRadiusWorld
+        let startAnchor = ShapeSnapper.nearestAnchor(
+            to: start,
+            among: viewModel.elements,
+            snapRadius: snapRadius
+        )
+        let endAnchor = ShapeSnapper.nearestAnchor(
+            to: end,
+            among: viewModel.elements,
+            snapRadius: snapRadius
+        )
+        arrow.startBinding = startAnchor.map {
+            ArrowBinding(elementId: $0.elementId, focus: $0.focus, gap: $0.gap, fixedPoint: $0.fixedPoint)
+        }
+        arrow.endBinding = endAnchor.map {
+            ArrowBinding(elementId: $0.elementId, focus: $0.focus, gap: $0.gap, fixedPoint: $0.fixedPoint)
+        }
+        let routed = ShapeSnapper.routeArrow(arrow, among: viewModel.elements)
+
+        var targets: [Point2D] = []
+        for anchor in [startAnchor, endAnchor].compactMap({ $0 }) {
+            if let element = viewModel.elements.first(where: { $0.id == anchor.elementId }) {
+                targets.append(contentsOf: ElementGeometry.snapAnchorPoints(for: element))
+            }
+        }
+        if targets.isEmpty {
+            targets = ShapeSnapper.snapTargets(
+                near: end,
+                among: viewModel.elements,
+                snapRadius: snapRadius * 1.5
+            )
+        }
+        var unique: [Point2D] = []
+        for target in targets where !unique.contains(where: { $0.distance(to: target) < 1.5 }) {
+            unique.append(target)
+        }
+        viewModel.setSnapTargets(unique)
+        return routed
+    }
+
+    // MARK: - Drawing / erasing
+
+    private func currentSnapConfiguration(preferArrow: Bool) -> ShapeSnapConfiguration {
+        guard let viewModel else { return ShapeSnapConfiguration() }
+        return ShapeSnapConfiguration(
+            documentKind: viewModel.documentKind,
+            strokeColor: viewModel.selectedColorHex,
+            backgroundColor: viewModel.defaultFillColor,
+            strokeWidth: viewModel.currentWidth,
+            fillStyle: viewModel.defaultFillStyle,
+            strokeStyle: viewModel.defaultStrokeStyle,
+            seed: previewSeed,
+            arrowheadEndStyle: viewModel.arrowEndStyle,
+            arrowRoutingStyle: viewModel.arrowRoutingStyle,
+            preferArrow: preferArrow,
+            roughnessOverride: viewModel.autoRoughness ? nil : viewModel.roughnessOverride
+        )
+    }
+
+    private func checkHoldSnap(now: TimeInterval) {
+        guard let viewModel else { return }
+        guard case .pen? = interaction, activePrimaryTouch != nil else { return }
+        guard viewModel.shapePreview == nil else { return }
+        guard realStrokePoints.count >= 6 else { return }
+        guard now - lastPenMoveTimestamp >= ShapeSnapper.holdDuration else { return }
+        let config = currentSnapConfiguration(preferArrow: false)
+        guard let snapped = ShapeSnapper.snap(points: realStrokePoints, configuration: config) else {
+            return
+        }
+        predictedStrokePoints.removeAll(keepingCapacity: true)
+        viewModel.setShapePreview(snapped)
+        renderer?.liveStroke = nil
+        pendingRedraw = true
     }
 
     private func eraserRadiusWorld(for mode: EraserMode) -> Double {
         let screenRadius: Double = mode.kind == .stroke ? 14 : 9
         let zoom = max(viewModel?.camera.zoom ?? 1, 0.0001)
         return screenRadius / zoom
-    }
-
-    private func processActiveTouch(_ touch: UITouch, event: UIEvent?, isEnding: Bool) {
-        guard let operation = drawingOperation else { return }
-        switch operation {
-        case .pen:
-            processPenTouch(touch, event: event, isEnding: isEnding)
-        case .eraser(let mode):
-            processEraserTouch(touch, event: event, mode: mode, isEnding: isEnding)
-        }
     }
 
     private func processPenTouch(_ touch: UITouch, event: UIEvent?, isEnding: Bool) {
@@ -572,6 +1204,18 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
             lastFallback = point.pressure
             lastRealTimestamp = sampleTimestamp
             lastRealLocation = sample.location(in: self)
+
+            let screenDistance = hypot(
+                lastRealLocation.x - lastPenScreenLocation.x,
+                lastRealLocation.y - lastPenScreenLocation.y
+            )
+            if screenDistance > 2.5 {
+                lastPenMoveTimestamp = CACurrentMediaTime()
+                lastPenScreenLocation = lastRealLocation
+                if viewModel?.shapePreview != nil, screenDistance > 6 {
+                    viewModel?.setShapePreview(nil)
+                }
+            }
         }
 
         if isEnding {
@@ -662,12 +1306,16 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
     }
 
     private func updateLiveStrokeRendering() {
-        guard let operation = drawingOperation else {
+        guard let interaction else {
             renderer?.liveStroke = nil
             return
         }
-        switch operation {
+        switch interaction {
         case .pen(let preset):
+            if viewModel?.shapePreview != nil {
+                renderer?.liveStroke = nil
+                return
+            }
             var points = realStrokePoints
             if !predictedStrokePoints.isEmpty {
                 points.append(contentsOf: predictedStrokePoints)
@@ -680,70 +1328,9 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate {
                 opacity: preset.opacity,
                 isComplete: false
             )
-        case .eraser:
+        default:
             renderer?.liveStroke = nil
         }
-    }
-
-    private func finishActiveDrawing(_ touch: UITouch, event: UIEvent?, cancelled: Bool) {
-        guard activeDrawingTouch === touch, let operation = drawingOperation else {
-            resetActiveTouchState()
-            return
-        }
-        guard let viewModel else {
-            resetActiveTouchState()
-            return
-        }
-
-        switch operation {
-        case .pen(let preset):
-            if !cancelled {
-                processPenTouch(touch, event: event, isEnding: true)
-                if !realStrokePoints.isEmpty {
-                    let stroke = StrokeElement(
-                        points: realStrokePoints,
-                        penStyle: preset.style,
-                        strokeColor: preset.colorHex,
-                        strokeWidth: preset.width,
-                        opacity: preset.opacity
-                    )
-                    viewModel.commitStroke(stroke)
-                }
-            }
-        case .eraser(let mode):
-            if !cancelled {
-                processEraserTouch(touch, event: event, mode: mode, isEnding: true)
-            }
-            viewModel.endInteractiveErase()
-        }
-
-        resetActiveTouchState()
-    }
-
-    private func cancelActiveDrawing() {
-        guard let operation = drawingOperation else {
-            resetActiveTouchState()
-            return
-        }
-        if case .eraser = operation {
-            viewModel?.endInteractiveErase()
-        }
-        resetActiveTouchState()
-    }
-
-    private func resetActiveTouchState() {
-        activeDrawingTouch = nil
-        drawingOperation = nil
-        realStrokePoints.removeAll(keepingCapacity: true)
-        predictedStrokePoints.removeAll(keepingCapacity: true)
-        estimationIndexToPointIndex.removeAll(keepingCapacity: true)
-        eraserLastWorldPoint = nil
-        lastRealTimestamp = 0
-        lastRealLocation = .zero
-        activeTouchStartTimestamp = 0
-        activeTouchAccumulatedDistance = 0
-        activeTouchLastLocation = .zero
-        renderer?.liveStroke = nil
     }
 }
 

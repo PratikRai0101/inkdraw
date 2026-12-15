@@ -95,6 +95,46 @@ fragment float4 inkFragmentShader(InkVaryings in [[stage_in]],
     return color;
 }
 
+// MARK: - World-space textured element pass (text & images)
+
+struct TexturedVertex {
+    float4 color;       // straight RGB tint + alpha opacity
+    float2 position;    // world-space position
+    float2 uv;
+};
+
+struct TexturedVaryings {
+    float4 position [[position]];
+    float4 color;
+    float2 uv;
+};
+
+vertex TexturedVaryings texturedVertexShader(uint vertexID [[vertex_id]],
+                                             device const TexturedVertex* vertices [[buffer(0)]],
+                                             constant CameraUniforms& camera [[buffer(1)]]) {
+    TexturedVertex v = vertices[vertexID];
+    TexturedVaryings out;
+    out.position = worldToClip(v.position, camera);
+    out.color = v.color;
+    out.uv = v.uv;
+    return out;
+}
+
+fragment float4 texturedFragmentShader(TexturedVaryings in [[stage_in]],
+                                       texture2d<float> texture [[texture(0)]],
+                                       constant FilterUniforms& filter [[buffer(0)]]) {
+    constexpr sampler textureSampler(address::clamp_to_edge, filter::linear);
+    float4 texel = texture.sample(textureSampler, in.uv); // premultiplied alpha
+    float alpha = texel.a;
+    float3 straight = alpha > 0.0001 ? texel.rgb / alpha : float3(0.0);
+    straight *= in.color.rgb;
+    if (filter.params.x > 0.5) {
+        straight = excalidrawDarkFilter(straight);
+    }
+    alpha *= in.color.a;
+    return float4(straight * alpha, alpha);
+}
+
 // MARK: - Textured composite pass (cached committed scene layers)
 
 vertex CompositeVaryings compositeVertexShader(uint vertexID [[vertex_id]],

@@ -10,8 +10,13 @@ struct WorkspaceView: View {
             MonochromeTheme.canvas
                 .ignoresSafeArea()
 
-            InkCanvasRepresentable(viewModel: viewModel)
-                .ignoresSafeArea()
+            GeometryReader { proxy in
+                ZStack {
+                    InkCanvasRepresentable(viewModel: viewModel)
+                    TextEditorOverlay(viewModel: viewModel, canvasSize: proxy.size)
+                }
+            }
+            .ignoresSafeArea()
 
             if viewModel.isZenMode {
                 zenExitButton
@@ -35,6 +40,14 @@ struct WorkspaceView: View {
             }
         }
         .persistentSystemOverlays(viewModel.isZenMode ? .hidden : .automatic)
+        .sheet(
+            isPresented: Binding(
+                get: { viewModel.isExportPresented },
+                set: { viewModel.isExportPresented = $0 }
+            )
+        ) {
+            ExportSheetView(viewModel: viewModel)
+        }
     }
 
     // MARK: - Dock + quick slots cluster
@@ -118,6 +131,13 @@ struct WorkspaceView: View {
                 isActive: viewModel.isCanvasDarkMode
             ) {
                 viewModel.toggleCanvasDarkMode()
+            }
+
+            controlButton(
+                systemImage: "square.and.arrow.up",
+                label: "Export board or selection"
+            ) {
+                viewModel.isExportPresented = true
             }
 
             controlButton(

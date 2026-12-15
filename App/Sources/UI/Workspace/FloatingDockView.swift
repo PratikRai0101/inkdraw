@@ -12,6 +12,8 @@ struct FloatingDockView: View {
         viewModel.dockEdge == .left || viewModel.dockEdge == .right
     }
 
+    private let toolCount = 10
+
     var body: some View {
         Group {
             if isVertical {
@@ -59,12 +61,18 @@ struct FloatingDockView: View {
 
     @ViewBuilder
     private var toolButtons: some View {
-        toolButton(.pen, systemImage: "pencil.tip")
-        toolButton(.highlighter, systemImage: "highlighter")
-        toolButton(.eraser, systemImage: "eraser")
+        toolButton(.select, systemImage: CanvasViewModel.Tool.select.systemImage)
+        toolButton(.lasso, systemImage: CanvasViewModel.Tool.lasso.systemImage)
+        toolButton(.pen, systemImage: CanvasViewModel.Tool.pen.systemImage)
+        toolButton(.highlighter, systemImage: CanvasViewModel.Tool.highlighter.systemImage)
+        toolButton(.eraser, systemImage: CanvasViewModel.Tool.eraser.systemImage)
+        shapeToolButton
+        toolButton(.arrow, systemImage: CanvasViewModel.Tool.arrow.systemImage)
+        toolButton(.text, systemImage: CanvasViewModel.Tool.text.systemImage)
+        toolButton(.laser, systemImage: CanvasViewModel.Tool.laser.systemImage)
         divider
-        documentKindButton
-        fingerDrawingButton
+        inspectorButton
+        moreMenu
     }
 
     private var divider: some View {
@@ -94,46 +102,132 @@ struct FloatingDockView: View {
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
-    private var documentKindButton: some View {
-        let isNotebook = viewModel.documentKind == .notebook
-        return Button {
-            viewModel.toggleDocumentKind()
+    private var shapeToolButton: some View {
+        let activeShape = viewModel.activeTool.shapeKind
+        let isActive = activeShape != nil
+        let currentKind = activeShape ?? viewModel.shapeKind
+        let icon: String
+        switch currentKind {
+        case .rectangle: icon = "rectangle"
+        case .diamond: icon = "diamond"
+        case .ellipse: icon = "circle"
+        case .triangle: icon = "triangle"
+        case .line: icon = "line.diagonal"
+        }
+        return Menu {
+            ForEach(ShapeKind.allCases, id: \.self) { kind in
+                Button {
+                    viewModel.selectShapeKind(kind)
+                } label: {
+                    Label(kindName(kind), systemImage: shapeIcon(kind))
+                }
+            }
         } label: {
-            Image(systemName: isNotebook ? "book.closed" : "rectangle")
+            Image(systemName: icon)
                 .font(.system(size: 16, weight: .medium))
                 .symbolRenderingMode(.monochrome)
-                .foregroundStyle(isNotebook ? MonochromeTheme.invertedInk : MonochromeTheme.ink)
+                .foregroundStyle(isActive ? MonochromeTheme.invertedInk : MonochromeTheme.ink)
                 .frame(width: MonochromeTheme.controlSize, height: MonochromeTheme.controlSize)
                 .background(
-                    Circle().fill(isNotebook ? MonochromeTheme.activeInk : Color.clear)
+                    Circle().fill(isActive ? MonochromeTheme.activeInk : Color.clear)
                 )
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Document preview")
-        .accessibilityValue(isNotebook ? "Notebook" : "Board")
-        .accessibilityHint("Toggles between Board and Notebook preview")
+        .accessibilityLabel("Shapes")
+        .accessibilityValue(kindName(currentKind))
     }
 
-    private var fingerDrawingButton: some View {
-        let isOn = viewModel.allowsFingerDrawing
+    private func kindName(_ kind: ShapeKind) -> String {
+        switch kind {
+        case .rectangle: return "Rectangle"
+        case .diamond: return "Diamond"
+        case .ellipse: return "Ellipse"
+        case .triangle: return "Triangle"
+        case .line: return "Line"
+        }
+    }
+
+    private func shapeIcon(_ kind: ShapeKind) -> String {
+        switch kind {
+        case .rectangle: return "rectangle"
+        case .diamond: return "diamond"
+        case .ellipse: return "circle"
+        case .triangle: return "triangle"
+        case .line: return "line.diagonal"
+        }
+    }
+
+    private var inspectorButton: some View {
+        let isActive = viewModel.isInspectorPresented
         return Button {
-            viewModel.toggleFingerDrawing()
+            viewModel.isInspectorPresented.toggle()
         } label: {
-            Image(systemName: "hand.point.up.left")
+            Image(systemName: "slider.horizontal.3")
                 .font(.system(size: 16, weight: .medium))
                 .symbolRenderingMode(.monochrome)
-                .foregroundStyle(isOn ? MonochromeTheme.invertedInk : MonochromeTheme.ink)
+                .foregroundStyle(isActive ? MonochromeTheme.invertedInk : MonochromeTheme.ink)
                 .frame(width: MonochromeTheme.controlSize, height: MonochromeTheme.controlSize)
                 .background(
-                    Circle().fill(isOn ? MonochromeTheme.activeInk : Color.clear)
+                    Circle().fill(isActive ? MonochromeTheme.activeInk : Color.clear)
                 )
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Finger drawing")
-        .accessibilityValue(isOn ? "On" : "Off")
-        .accessibilityHint("When on, a finger draws or erases with the active tool instead of panning")
+        .accessibilityLabel("Inspector")
+        .popover(
+            isPresented: Binding(
+                get: { viewModel.isInspectorPresented },
+                set: { viewModel.isInspectorPresented = $0 }
+            ),
+            arrowEdge: popoverArrowEdge
+        ) {
+            InspectorPopoverView(viewModel: viewModel)
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private var popoverArrowEdge: Edge {
+        switch viewModel.dockEdge {
+        case .top: return .bottom
+        case .bottom: return .top
+        case .left: return .trailing
+        case .right: return .leading
+        }
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            Button {
+                viewModel.toggleDocumentKind()
+            } label: {
+                Label(
+                    viewModel.documentKind == .notebook ? "Switch to Board" : "Switch to Notebook",
+                    systemImage: viewModel.documentKind == .notebook ? "rectangle" : "book.closed"
+                )
+            }
+            Button {
+                viewModel.toggleFingerDrawing()
+            } label: {
+                Label(
+                    viewModel.allowsFingerDrawing ? "Finger Drawing: On" : "Finger Drawing: Off",
+                    systemImage: "hand.point.up.left"
+                )
+            }
+            Divider()
+            Button {
+                viewModel.isExportPresented = true
+            } label: {
+                Label("Export…", systemImage: "square.and.arrow.up")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 17, weight: .medium))
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(MonochromeTheme.ink)
+                .frame(width: MonochromeTheme.controlSize, height: MonochromeTheme.controlSize)
+                .contentShape(Circle())
+        }
+        .accessibilityLabel("More options")
     }
 
     // MARK: - Drag & snap
@@ -155,9 +249,10 @@ struct FloatingDockView: View {
     private func nearestEdge(for translation: CGSize) -> CanvasViewModel.DockEdge {
         let current = viewModel.dockEdge
         let horizontalLayout = current == .top || current == .bottom
+        let longSide = CGFloat(toolCount) * (MonochromeTheme.controlSize + 4) + 32
         let dockSize = horizontalLayout
-            ? CGSize(width: 228, height: MonochromeTheme.dockHeight)
-            : CGSize(width: MonochromeTheme.dockHeight, height: 228)
+            ? CGSize(width: longSide, height: MonochromeTheme.dockHeight)
+            : CGSize(width: MonochromeTheme.dockHeight, height: longSide)
 
         let baseCenter: CGPoint
         switch current {
