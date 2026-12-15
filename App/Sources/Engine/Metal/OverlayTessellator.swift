@@ -114,6 +114,21 @@ enum OverlayTessellator {
             }
         }
 
+        // MARK: PDF text selection highlight
+
+        if !viewModel.pdfSelectionRects.isEmpty {
+            let selectionFill = ElementTessellator.color(hex: accentHex, opacity: 0.26)
+            for rect in viewModel.pdfSelectionRects {
+                let corners = [
+                    Point2D(x: rect.minX, y: rect.minY),
+                    Point2D(x: rect.maxX, y: rect.minY),
+                    Point2D(x: rect.maxX, y: rect.maxY),
+                    Point2D(x: rect.minX, y: rect.maxY),
+                ]
+                ElementTessellator.appendPolygonFill(points: corners, color: selectionFill, into: &vertices)
+            }
+        }
+
         // MARK: Freeform lasso path
 
         if viewModel.lassoPath.count >= 2 {

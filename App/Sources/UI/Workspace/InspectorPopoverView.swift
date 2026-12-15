@@ -215,6 +215,38 @@ struct InspectorPopoverView: View {
                     }
                 }
 
+                if viewModel.canConvertSelectedHandwritingToText {
+                    section("Handwriting") {
+                        Button {
+                            Task {
+                                _ = await viewModel.convertSelectedHandwritingToText()
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if viewModel.isConvertingHandwriting {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "text.viewfinder")
+                                        .font(.system(size: 13, weight: .medium))
+                                }
+                                Text(viewModel.isConvertingHandwriting ? "Recognizing…" : "Convert Handwriting to Text")
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                Spacer()
+                            }
+                            .foregroundStyle(MonochromeTheme.ink)
+                            .padding(.horizontal, 10)
+                            .frame(height: 34)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(MonochromeTheme.chipSurface)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isConvertingHandwriting)
+                    }
+                }
+
                 if viewModel.hasSelection {
                     section("Arrange") {
                         VStack(alignment: .leading, spacing: 8) {

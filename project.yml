@@ -48,6 +48,9 @@ targets:
         product: InkCore
       - package: InkCore
         product: RoughSwift
+      - sdk: libsqlite3.tbd
+      - sdk: PDFKit.framework
+      - sdk: Vision.framework
 
 schemes:
   InkDraw:

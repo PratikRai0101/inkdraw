@@ -27,7 +27,7 @@
 </div>
 
 > [!NOTE]
-> **InkDraw is in active development.** The architecture, domain glossary, and ADRs are locked; implementation is rolling out across three phases (120Hz Metal ink → `.excalidraw` v2 parity → `.inkbook` notebooks, interactive PDFs, and Vision search).
+> **InkDraw V1 is feature-complete across Phases 1–3** (120Hz Hybrid Metal ink engine, lossless `.excalidraw` v2 parity, `.inkbook` incremental notebooks, interactive `PDFKit` layer, folder-backed Library, Vision OCR + SQLite FTS5 search, Snippets, and keyboard/trackpad multi-window support). Open `InkDraw.xcodeproj` in Xcode, pick your signing team, and deploy to your iPad Pro.
 
 ## Why InkDraw?
 
@@ -114,7 +114,7 @@ Open `InkDraw.xcodeproj` in Xcode, pick your signing team, and run on your iPad 
 - [x] Domain model, glossary (`CONTEXT.md`), ADRs (`0001`–`0006`), and architecture blueprint
 - [x] **Phase 1**: `InkCore`, 120Hz Hybrid Metal ink engine, Ballpoint/Fountain/Brush/Highlighter, Stroke & Precision Erasers, Smart Pencil-First routing, adaptive floating dock
 - [x] **Phase 2**: `RoughSwift` deterministic PRNG, lossless `.excalidraw` v2 codec, shapes/bound text/magnetic arrows, Dark Mode shader, M2 Hover, draw-and-hold snapping, PNG/SVG export
-- [ ] **Phase 3**: `.inkbook` directory packages, interactive PDF layer, folder-backed Library & iCloud/mounted Locations, multi-window shared Document Store, Vision OCR + FTS5 search, Snippets, keyboard/trackpad shortcuts
+- [x] **Phase 3**: `.inkbook` directory packages, interactive PDF layer, folder-backed Library & iCloud/mounted Locations, multi-window shared Document Store, Vision OCR + FTS5 search, Snippets, keyboard/trackpad shortcuts
 
 ## Contributing
 

@@ -24,6 +24,7 @@ struct FilterUniforms {
 
     static let disabled = FilterUniforms(params: SIMD4<Float>(0, 0, 0, 0))
     static let darkMode = FilterUniforms(params: SIMD4<Float>(1, 0, 0, 0))
+    static let nightReadingInvert = FilterUniforms(params: SIMD4<Float>(0, 1, 0, 0))
 }
 
 struct CompositeVertex {

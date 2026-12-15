@@ -12,7 +12,7 @@ struct FloatingDockView: View {
         viewModel.dockEdge == .left || viewModel.dockEdge == .right
     }
 
-    private let toolCount = 10
+    private let toolCount = 12
 
     var body: some View {
         Group {
@@ -70,6 +70,7 @@ struct FloatingDockView: View {
         toolButton(.arrow, systemImage: CanvasViewModel.Tool.arrow.systemImage)
         toolButton(.text, systemImage: CanvasViewModel.Tool.text.systemImage)
         toolButton(.laser, systemImage: CanvasViewModel.Tool.laser.systemImage)
+        snippetButton
         divider
         inspectorButton
         moreMenu
@@ -186,6 +187,35 @@ struct FloatingDockView: View {
         }
     }
 
+    private var snippetButton: some View {
+        let isActive = viewModel.isSnippetPickerPresented
+        return Button {
+            viewModel.isSnippetPickerPresented.toggle()
+        } label: {
+            Image(systemName: "square.on.square.dashed")
+                .font(.system(size: 16, weight: .medium))
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(isActive ? MonochromeTheme.invertedInk : MonochromeTheme.ink)
+                .frame(width: MonochromeTheme.controlSize, height: MonochromeTheme.controlSize)
+                .background(
+                    Circle().fill(isActive ? MonochromeTheme.activeInk : Color.clear)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Snippets")
+        .popover(
+            isPresented: Binding(
+                get: { viewModel.isSnippetPickerPresented },
+                set: { viewModel.isSnippetPickerPresented = $0 }
+            ),
+            arrowEdge: popoverArrowEdge
+        ) {
+            SnippetPickerPopover(viewModel: viewModel)
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+
     private var popoverArrowEdge: Edge {
         switch viewModel.dockEdge {
         case .top: return .bottom
@@ -198,13 +228,22 @@ struct FloatingDockView: View {
     private var moreMenu: some View {
         Menu {
             Button {
-                viewModel.toggleDocumentKind()
+                _ = viewModel.copySelectionToPasteboard()
             } label: {
-                Label(
-                    viewModel.documentKind == .notebook ? "Switch to Board" : "Switch to Notebook",
-                    systemImage: viewModel.documentKind == .notebook ? "rectangle" : "book.closed"
-                )
+                Label("Copy", systemImage: "doc.on.doc")
             }
+            .disabled(!viewModel.hasSelection)
+            Button {
+                _ = viewModel.pasteFromPasteboard()
+            } label: {
+                Label("Paste", systemImage: "doc.on.clipboard")
+            }
+            Button {
+                viewModel.selectAll()
+            } label: {
+                Label("Select All", systemImage: "square.dashed")
+            }
+            Divider()
             Button {
                 viewModel.toggleFingerDrawing()
             } label: {
@@ -213,7 +252,6 @@ struct FloatingDockView: View {
                     systemImage: "hand.point.up.left"
                 )
             }
-            Divider()
             Button {
                 viewModel.isExportPresented = true
             } label: {

@@ -1,5 +1,7 @@
 import Foundation
 import Observation
+import UIKit
+import Metal
 import InkCore
 
 /// Main-actor workspace state: tools, style defaults, selection, committed
@@ -99,6 +101,8 @@ final class CanvasViewModel {
         var isDarkBoard: Bool
         var template: PaperTemplate
         var paperTheme: PaperTheme
+        var pageWidth: Double = NotebookPage.defaultWidth
+        var pageHeight: Double = NotebookPage.defaultHeight
 
         /// ADR-0005: Boards apply Excalidraw's perceptual dark filter; Notebooks
         /// keep literal WYSIWYG colors for their paper theme.
@@ -156,6 +160,23 @@ final class CanvasViewModel {
     var boardSource: String = ExcalidrawCodec.defaultSource
     var boardExtraFields: [String: JSONValue] = [:]
 
+    // MARK: - Notebook state
+
+    var notebookID: String = UUID().uuidString
+    var notebookTitle: String = "Untitled Notebook"
+    var notebookCreatedAt: Date = Date()
+    var notebookPages: [NotebookPage] = []
+    var currentPageIndex: Int = 0
+    var isNightReadingInvert: Bool = false
+    var isConvertingHandwriting: Bool = false
+    private(set) var pdfSelectionRects: [Rect2D] = []
+    private(set) var selectedPDFText: String?
+    @ObservationIgnored var pdfController: InteractivePDFController?
+    @ObservationIgnored var activePDFReference: PDFPageReference?
+    @ObservationIgnored var onOpenExternalURL: ((URL) -> Void)?
+    @ObservationIgnored var onRequestGlobalSearch: (() -> Void)?
+    @ObservationIgnored var canvasSize: CGSize = .zero
+
     // MARK: - Tool state
 
     var activeTool: Tool = .pen
@@ -209,8 +230,12 @@ final class CanvasViewModel {
     var dockEdge: DockEdge = .bottom
     var isInspectorPresented: Bool = false
     var isExportPresented: Bool = false
+    var isSnippetPickerPresented: Bool = false
 
     @ObservationIgnored private var hasCenteredCamera = false
+    @ObservationIgnored private var session: DocumentSession?
+    @ObservationIgnored private var lastAppliedSessionRevision = 0
+    @ObservationIgnored private var suppressDocumentSync = false
 
     // MARK: - Computed tool state
 
@@ -265,13 +290,61 @@ final class CanvasViewModel {
                 paperTheme: .light
             )
         case .notebook:
+            let page = currentNotebookPage
             return RenderBackdrop(
                 kind: .notebook,
                 isDarkBoard: false,
                 template: paperTemplate,
-                paperTheme: paperTheme
+                paperTheme: paperTheme,
+                pageWidth: page?.width ?? NotebookPage.defaultWidth,
+                pageHeight: page?.height ?? NotebookPage.defaultHeight
             )
         }
+    }
+
+    /// Current Notebook Page, if the active page index is valid.
+    var currentNotebookPage: NotebookPage? {
+        guard notebookPages.indices.contains(currentPageIndex) else { return nil }
+        return notebookPages[currentPageIndex]
+    }
+
+    var currentNotebookPageID: String? {
+        currentNotebookPage?.id
+    }
+
+    var currentPDFAssetHash: String? {
+        currentNotebookPage?.pdfAssetHash
+    }
+
+    var hasPDFBackground: Bool {
+        pdfController != nil
+    }
+
+    var destinationIsDark: Bool {
+        documentKind == .board ? isCanvasDarkMode : paperTheme == .dark
+    }
+
+    var documentTitle: String {
+        documentKind == .board ? boardTitle : notebookTitle
+    }
+
+    var canConvertSelectedHandwritingToText: Bool {
+        selectedElements.contains { element in
+            if case .stroke(let stroke) = element { return !stroke.isHighlighter }
+            return false
+        }
+    }
+
+    var canPasteFromPasteboard: Bool {
+        UIPasteboard.general.data(forPasteboardType: ClipboardPayload.pasteboardType) != nil
+    }
+
+    var pdfOutlineNodes: [PDFOutlineNode] {
+        pdfController?.outlineTree() ?? []
+    }
+
+    var hasPDFOutline: Bool {
+        !pdfOutlineNodes.isEmpty
     }
 
     var appliesPerceptualDarkFilter: Bool {
@@ -485,11 +558,16 @@ final class CanvasViewModel {
         isCanvasDarkMode.toggle()
         if documentKind == .notebook {
             paperTheme = isCanvasDarkMode ? .dark : .light
+            storeActivePageState()
+            bumpRevision(syncDocument: false)
+            syncCurrentDocumentToSession()
+        } else {
+            bumpRevision(syncDocument: false)
         }
-        bumpRevision()
     }
 
     func toggleDocumentKind() {
+        guard session == nil else { return }
         switch documentKind {
         case .board:
             documentKind = .notebook
@@ -497,7 +575,17 @@ final class CanvasViewModel {
         case .notebook:
             documentKind = .board
         }
-        bumpRevision()
+        bumpRevision(syncDocument: false)
+    }
+
+    func toggleNightReadingInvert() {
+        isNightReadingInvert.toggle()
+        pdfController?.nightReadingInvert = isNightReadingInvert
+        bumpRevision(syncDocument: false)
+    }
+
+    func updateCanvasSize(_ size: CGSize) {
+        canvasSize = size
     }
 
     func toggleZenMode() {
@@ -539,9 +627,19 @@ final class CanvasViewModel {
     }
 
     func clearSelection() {
-        guard !selectedIDs.isEmpty else { return }
-        selectedIDs.removeAll()
-        bumpOverlay()
+        var changed = false
+        if !selectedIDs.isEmpty {
+            selectedIDs.removeAll()
+            changed = true
+        }
+        if selectedPDFText != nil || !pdfSelectionRects.isEmpty {
+            selectedPDFText = nil
+            pdfSelectionRects = []
+            changed = true
+        }
+        if changed {
+            bumpOverlay()
+        }
     }
 
     func selectAll() {
@@ -933,6 +1031,7 @@ final class CanvasViewModel {
         if session.isNew || !elements.contains(where: { $0.id == session.elementId }) {
             selectedIDs.remove(session.elementId)
         }
+        syncCurrentDocumentToSession()
         bumpOverlay()
     }
 
@@ -941,11 +1040,12 @@ final class CanvasViewModel {
         if let baseline = textEditBaseline {
             elements = baseline
             rebuildSpatialState()
-            bumpRevision()
+            bumpRevision(syncDocument: false)
         }
         textEditing = nil
         textEditBaseline = nil
         selectedIDs.remove(session.elementId)
+        syncCurrentDocumentToSession()
         bumpOverlay()
     }
 
@@ -992,6 +1092,7 @@ final class CanvasViewModel {
         transformBaseline = nil
         transformInitialBounds = nil
         history.commit(name: transformName, before: baseline, after: elements)
+        syncCurrentDocumentToSession()
         bumpOverlay()
     }
 
@@ -1008,7 +1109,7 @@ final class CanvasViewModel {
     private func applyLiveElements(_ updated: [CanvasElement]) {
         elements = updated
         rebuildSpatialState(preserveOrderDictionaries: true)
-        bumpRevision()
+        bumpRevision(syncDocument: false)
         bumpOverlay()
     }
 
@@ -1360,6 +1461,7 @@ final class CanvasViewModel {
             before: before,
             after: elements
         )
+        syncCurrentDocumentToSession()
         bumpOverlay()
     }
 
@@ -1579,6 +1681,9 @@ final class CanvasViewModel {
 
     func loadBoard(_ board: BoardDocument) {
         if textEditing != nil { cancelTextEditing() }
+        suppressDocumentSync = true
+        defer { suppressDocumentSync = false }
+        documentKind = .board
         boardID = board.id
         boardTitle = board.title
         boardAppState = board.appState
@@ -1588,6 +1693,9 @@ final class CanvasViewModel {
         elements = board.elements
         history.clear()
         selectedIDs.removeAll()
+        selectedPDFText = nil
+        pdfSelectionRects = []
+        clearPDFState()
         interactiveSnapshot = nil
         transformBaseline = nil
         shapePreview = nil
@@ -1596,14 +1704,729 @@ final class CanvasViewModel {
         snapTargets.removeAll()
         laserTrail.removeAll()
         rebuildSpatialState()
+        bumpRevision(syncDocument: false)
+        bumpOverlay()
+    }
+
+    // MARK: - DocumentSession backing
+
+    /// Binds this canvas to the shared per-URL session and loads its content.
+    func attach(session: DocumentSession) {
+        if self.session === session {
+            sessionDidBroadcastChange()
+            return
+        }
+        self.session = session
+        switch session.kind {
+        case .board:
+            loadBoard(session.boardDocument)
+        case .notebook:
+            suppressDocumentSync = true
+            loadNotebookContent(session.notebookDocument, preferredPageIndex: nil)
+            suppressDocumentSync = false
+            bumpRevision(syncDocument: false)
+            bumpOverlay()
+        }
+        lastAppliedSessionRevision = session.revision
+    }
+
+    /// Called by the workspace when the shared session revision changes.
+    func sessionDidBroadcastChange() {
+        guard let session else { return }
+        guard session.revision != lastAppliedSessionRevision else { return }
+        lastAppliedSessionRevision = session.revision
+        applyExternalSessionContent(session)
+    }
+
+    private func applyExternalSessionContent(_ session: DocumentSession) {
+        let previousSuppress = suppressDocumentSync
+        suppressDocumentSync = true
+        defer { suppressDocumentSync = previousSuppress }
+        if textEditing != nil {
+            textEditing = nil
+            textEditBaseline = nil
+        }
+
+        switch session.kind {
+        case .board:
+            let board = session.boardDocument
+            let elementsChanged = elements != board.elements
+            documentKind = .board
+            boardID = board.id
+            boardTitle = board.title
+            boardAppState = board.appState
+            boardFiles = board.files
+            boardSource = board.source
+            boardExtraFields = board.extraFields
+            if elementsChanged {
+                elements = board.elements
+                history.clear()
+                interactiveSnapshot = nil
+                transformBaseline = nil
+                shapePreview = nil
+                marqueeRect = nil
+                lassoPath.removeAll()
+                snapTargets.removeAll()
+                rebuildSpatialState()
+                pruneSelection()
+            }
+            bumpRevision(syncDocument: false)
+            bumpOverlay()
+
+        case .notebook:
+            let activePageID = currentNotebookPageID
+            let previousElements = elements
+            let document = session.notebookDocument
+            let preferredIndex: Int
+            if let activePageID,
+               let index = document.pages.firstIndex(where: { $0.id == activePageID })
+            {
+                preferredIndex = index
+            } else {
+                preferredIndex = min(max(currentPageIndex, 0), max(document.pages.count - 1, 0))
+            }
+            notebookID = document.id
+            notebookTitle = document.title
+            notebookCreatedAt = document.createdAt
+            notebookPages = document.pages
+            currentPageIndex = preferredIndex
+            documentKind = .notebook
+            let page = currentNotebookPage
+            elements = page?.elements ?? []
+            paperTemplate = page?.template ?? .ruled
+            paperTheme = page?.paperTheme ?? .light
+            isCanvasDarkMode = paperTheme == .dark
+            boardFiles = page.flatMap { session.files(forPageID: $0.id) } ?? [:]
+            boardID = page?.id ?? notebookID
+            boardTitle = notebookTitle
+            if previousElements != elements || activePageID != page?.id {
+                history.clear()
+                interactiveSnapshot = nil
+                transformBaseline = nil
+                shapePreview = nil
+                marqueeRect = nil
+                lassoPath.removeAll()
+                snapTargets.removeAll()
+                rebuildSpatialState()
+                pruneSelection()
+            }
+            clearPDFTextSelection()
+            loadPDFForActivePage()
+            bumpRevision(syncDocument: false)
+            bumpOverlay()
+        }
+    }
+
+    private func syncCurrentDocumentToSession() {
+        guard let session else { return }
+        switch documentKind {
+        case .board:
+            session.updateBoard(exportBoardDocument())
+            lastAppliedSessionRevision = session.revision
+        case .notebook:
+            guard notebookPages.indices.contains(currentPageIndex) else { return }
+            let pageID = notebookPages[currentPageIndex].id
+            storeActivePageState()
+            let document = currentNotebookDocument()
+            session.updateNotebook(document, dirtyPageIDs: [pageID])
+            lastAppliedSessionRevision = session.revision
+        }
+    }
+
+    private func syncNotebookStructure(dirtyPageIDs: Set<String>) {
+        guard let session else { return }
+        let document = currentNotebookDocument()
+        session.updateNotebook(document, dirtyPageIDs: dirtyPageIDs)
+        lastAppliedSessionRevision = session.revision
+    }
+
+    func currentNotebookDocument() -> NotebookDocument {
+        var pages = notebookPages
+        if pages.indices.contains(currentPageIndex) {
+            pages[currentPageIndex].elements = elements
+            pages[currentPageIndex].template = paperTemplate
+            pages[currentPageIndex].paperTheme = paperTheme
+        }
+        return NotebookDocument(
+            id: notebookID,
+            title: notebookTitle,
+            pages: pages,
+            createdAt: notebookCreatedAt,
+            modifiedAt: Date()
+        )
+    }
+
+    // MARK: - Notebook pages
+
+    private func loadNotebookContent(
+        _ document: NotebookDocument,
+        preferredPageIndex: Int?
+    ) {
+        let previousSuppress = suppressDocumentSync
+        suppressDocumentSync = true
+        defer { suppressDocumentSync = previousSuppress }
+        notebookID = document.id
+        notebookTitle = document.title
+        notebookCreatedAt = document.createdAt
+        notebookPages = document.pages
+        documentKind = .notebook
+        if let preferredPageIndex, notebookPages.indices.contains(preferredPageIndex) {
+            currentPageIndex = preferredPageIndex
+        } else {
+            currentPageIndex = min(max(currentPageIndex, 0), max(notebookPages.count - 1, 0))
+        }
+        if currentNotebookPage == nil {
+            let page = NotebookPage(template: .ruled, paperTheme: .light)
+            notebookPages = [page]
+            currentPageIndex = 0
+        }
+        loadActivePageContent()
+    }
+
+    private func storeActivePageState() {
+        guard documentKind == .notebook, notebookPages.indices.contains(currentPageIndex) else { return }
+        var page = notebookPages[currentPageIndex]
+        page.elements = elements
+        page.template = paperTemplate
+        page.paperTheme = paperTheme
+        page.modifiedAt = Date()
+        notebookPages[currentPageIndex] = page
+        if let session {
+            session.setPageFiles(boardFiles, forPageID: page.id)
+        }
+    }
+
+    private func loadActivePageContent() {
+        let previousSuppress = suppressDocumentSync
+        suppressDocumentSync = true
+        defer { suppressDocumentSync = previousSuppress }
+        if textEditing != nil {
+            textEditing = nil
+            textEditBaseline = nil
+        }
+        guard let page = currentNotebookPage else {
+            elements = []
+            paperTemplate = .ruled
+            paperTheme = .light
+            boardFiles = [:]
+            clearPDFState()
+            clearPDFTextSelection()
+            rebuildSpatialState()
+            return
+        }
+        elements = page.elements
+        paperTemplate = page.template
+        paperTheme = page.paperTheme
+        isCanvasDarkMode = page.paperTheme == .dark
+        adaptDefaultInkColor(for: page.paperTheme)
+        boardFiles = session?.files(forPageID: page.id) ?? [:]
+        boardID = page.id
+        boardTitle = notebookTitle
+        history.clear()
+        selectedIDs.removeAll()
+        interactiveSnapshot = nil
+        transformBaseline = nil
+        shapePreview = nil
+        marqueeRect = nil
+        lassoPath.removeAll()
+        snapTargets.removeAll()
+        laserTrail.removeAll()
+        selectedPDFText = nil
+        pdfSelectionRects = []
+        rebuildSpatialState()
+        loadPDFForActivePage()
+    }
+
+    private func adaptDefaultInkColor(for theme: PaperTheme) {
+        if theme == .dark, selectedColorHex.lowercased() == "#1e1e1e" {
+            selectedColorHex = "#f1f3f5"
+        } else if theme != .dark, selectedColorHex.lowercased() == "#f1f3f5" {
+            selectedColorHex = "#1e1e1e"
+        }
+    }
+
+    func switchNotebookPage(to index: Int) {
+        guard documentKind == .notebook, notebookPages.indices.contains(index) else { return }
+        if textEditing != nil { commitTextEditingCurrent() }
+        guard index != currentPageIndex else { return }
+        storeActivePageState()
+        currentPageIndex = index
+        loadActivePageContent()
+        bumpRevision(syncDocument: false)
+        bumpOverlay()
+    }
+
+    func addNotebookPage(template: PaperTemplate = .ruled, theme: PaperTheme? = nil) {
+        guard documentKind == .notebook else { return }
+        if textEditing != nil { commitTextEditingCurrent() }
+        storeActivePageState()
+        let newPage = NotebookPage(template: template, paperTheme: theme ?? paperTheme)
+        notebookPages.append(newPage)
+        currentPageIndex = notebookPages.count - 1
+        loadActivePageContent()
+        bumpRevision(syncDocument: false)
+        bumpOverlay()
+        syncNotebookStructure(dirtyPageIDs: [newPage.id])
+    }
+
+    func duplicateNotebookPage(at index: Int) {
+        guard documentKind == .notebook, notebookPages.indices.contains(index) else { return }
+        if textEditing != nil { commitTextEditingCurrent() }
+        storeActivePageState()
+        let source = notebookPages[index]
+        let newPage = NotebookPage(
+            template: source.template,
+            paperTheme: source.paperTheme,
+            width: source.width,
+            height: source.height,
+            elements: ElementRemapper.remap(source.elements),
+            pdfAssetHash: source.pdfAssetHash
+        )
+        let insertIndex = index + 1
+        notebookPages.insert(newPage, at: insertIndex)
+        if let session {
+            if let reference = session.pdfReference(forPageID: source.id) {
+                session.setPDFReference(reference, forPageID: newPage.id)
+            }
+            let files = session.files(forPageID: source.id)
+            if !files.isEmpty {
+                session.setPageFiles(files, forPageID: newPage.id)
+            }
+        }
+        currentPageIndex = insertIndex
+        loadActivePageContent()
+        bumpRevision(syncDocument: false)
+        bumpOverlay()
+        syncNotebookStructure(dirtyPageIDs: [newPage.id])
+    }
+
+    func moveNotebookPages(from offsets: IndexSet, to destination: Int) {
+        guard documentKind == .notebook else { return }
+        if textEditing != nil { commitTextEditingCurrent() }
+        storeActivePageState()
+        let activeID = currentNotebookPageID
+        let moving = offsets.sorted().compactMap { index -> NotebookPage? in
+            notebookPages.indices.contains(index) ? notebookPages[index] : nil
+        }
+        let remaining = notebookPages.enumerated()
+            .filter { !offsets.contains($0.offset) }
+            .map(\.element)
+        let removedBeforeDestination = offsets.filter { $0 < destination }.count
+        let adjustedDestination = min(max(destination - removedBeforeDestination, 0), remaining.count)
+        var reordered = remaining
+        reordered.insert(contentsOf: moving, at: adjustedDestination)
+        notebookPages = reordered
+        if let activeID, let index = notebookPages.firstIndex(where: { $0.id == activeID }) {
+            currentPageIndex = index
+        }
+        if notebookPages.indices.contains(currentPageIndex) {
+            boardID = notebookPages[currentPageIndex].id
+        }
+        bumpRevision(syncDocument: false)
+        syncNotebookStructure(dirtyPageIDs: [])
+    }
+
+    func deleteNotebookPage(at index: Int) {
+        guard documentKind == .notebook, notebookPages.count > 1, notebookPages.indices.contains(index) else { return }
+        if textEditing != nil { commitTextEditingCurrent() }
+        storeActivePageState()
+        let activeID = currentNotebookPageID
+        notebookPages.remove(at: index)
+        if let activeID, let newIndex = notebookPages.firstIndex(where: { $0.id == activeID }) {
+            currentPageIndex = newIndex
+        } else {
+            currentPageIndex = min(index, notebookPages.count - 1)
+            loadActivePageContent()
+        }
+        bumpRevision(syncDocument: false)
+        bumpOverlay()
+        syncNotebookStructure(dirtyPageIDs: [])
+    }
+
+    func updateActivePage(template: PaperTemplate? = nil, theme: PaperTheme? = nil) {
+        guard documentKind == .notebook, notebookPages.indices.contains(currentPageIndex) else { return }
+        if let template { paperTemplate = template }
+        if let theme {
+            paperTheme = theme
+            isCanvasDarkMode = theme == .dark
+            adaptDefaultInkColor(for: theme)
+        }
+        storeActivePageState()
         bumpRevision()
+        bumpOverlay()
+    }
+
+    func notebookPageIndex(forPDFPageIndex pdfPageIndex: Int) -> Int? {
+        guard let hash = currentPDFAssetHash else { return nil }
+        return notebookPages.firstIndex { page in
+            guard page.pdfAssetHash == hash else { return false }
+            let reference = session?.pdfReference(forPageID: page.id)
+            return (reference?.pageIndex ?? 0) == pdfPageIndex
+        }
+    }
+
+    func openPDFPage(_ pdfPageIndex: Int) {
+        guard let index = notebookPageIndex(forPDFPageIndex: pdfPageIndex) else { return }
+        switchNotebookPage(to: index)
+    }
+
+    func jumpToPDFOutlineDestination(_ pdfPageIndex: Int) {
+        openPDFPage(pdfPageIndex)
+    }
+
+    // MARK: - PDF backing
+
+    private func loadPDFForActivePage() {
+        clearPDFState()
+        guard documentKind == .notebook,
+              let session,
+              let page = currentNotebookPage,
+              let hash = page.pdfAssetHash
+        else { return }
+        let reference = session.pdfReference(forPageID: page.id)
+            ?? PDFPageReference(assetHash: hash, pageIndex: 0, width: page.width, height: page.height)
+        let assetURL = session.assetURL(forHash: hash)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let controller = InteractivePDFController(
+                  assetURL: assetURL,
+                  pageReference: reference,
+                  pageWorldWidth: page.width,
+                  pageWorldHeight: page.height,
+                  device: device
+              )
+        else { return }
+        controller.nightReadingInvert = isNightReadingInvert
+        controller.onTextureReady = { [weak self] in
+            self?.pdfTextureDidBecomeReady()
+        }
+        pdfController = controller
+        activePDFReference = reference
+    }
+
+    private func clearPDFState() {
+        pdfController?.onTextureReady = nil
+        pdfController = nil
+        activePDFReference = nil
+    }
+
+    private func pdfTextureDidBecomeReady() {
+        overlayRevision &+= 1
+    }
+
+    // MARK: - PDF interaction
+
+    func pdfLink(at worldPoint: Point2D) -> PDFLinkTarget? {
+        guard documentKind == .notebook, let controller = pdfController else { return nil }
+        return controller.link(at: worldPoint)
+    }
+
+    func pdfText(at worldPoint: Point2D) -> String? {
+        guard documentKind == .notebook, let controller = pdfController else { return nil }
+        return controller.text(at: worldPoint)?.text
+    }
+
+    @discardableResult
+    func activatePDFLink(at worldPoint: Point2D) -> Bool {
+        guard let link = pdfLink(at: worldPoint) else { return false }
+        switch link {
+        case .page(let pdfPageIndex):
+            openPDFPage(pdfPageIndex)
+        case .url(let url):
+            onOpenExternalURL?(url)
+        }
+        return true
+    }
+
+    func handleCanvasTap(at worldPoint: Point2D) -> Bool {
+        guard documentKind == .notebook, let controller = pdfController else { return false }
+        if let link = controller.link(at: worldPoint) {
+            switch link {
+            case .page(let pdfPageIndex):
+                openPDFPage(pdfPageIndex)
+            case .url(let url):
+                onOpenExternalURL?(url)
+            }
+            return true
+        }
+        if let selection = controller.text(at: worldPoint) {
+            selectedPDFText = selection.text
+            pdfSelectionRects = selection.worldRects
+            bumpOverlay()
+            return true
+        }
+        if selectedPDFText != nil || !pdfSelectionRects.isEmpty {
+            clearPDFTextSelection()
+        }
+        return false
+    }
+
+    @discardableResult
+    func copyPDFText(at worldPoint: Point2D) -> Bool {
+        guard let text = pdfText(at: worldPoint), !text.isEmpty else { return false }
+        UIPasteboard.general.string = text
+        return true
+    }
+
+    func beginPDFTextSelection(at worldPoint: Point2D) -> Bool {
+        guard let selection = pdfController?.text(at: worldPoint) else { return false }
+        selectedPDFText = selection.text
+        pdfSelectionRects = selection.worldRects
+        bumpOverlay()
+        return true
+    }
+
+    func updatePDFTextSelection(from start: Point2D, to end: Point2D) {
+        guard let controller = pdfController else { return }
+        let rect = Rect2D(
+            x: min(start.x, end.x),
+            y: min(start.y, end.y),
+            width: abs(end.x - start.x),
+            height: abs(end.y - start.y)
+        )
+        if let selection = controller.textSelection(in: rect) {
+            selectedPDFText = selection.text
+            pdfSelectionRects = selection.worldRects
+        }
+        bumpOverlay()
+    }
+
+    func endPDFTextSelection() {
+        bumpOverlay()
+    }
+
+    func clearPDFTextSelection() {
+        guard selectedPDFText != nil || !pdfSelectionRects.isEmpty else { return }
+        selectedPDFText = nil
+        pdfSelectionRects = []
+        bumpOverlay()
+    }
+
+    // MARK: - Snippets, clipboard & handwriting conversion
+
+    private func defaultDropPoint() -> Point2D {
+        if canvasSize.width > 1, canvasSize.height > 1 {
+            return camera.screenToWorld(
+                Point2D(x: Double(canvasSize.width) * 0.5, y: Double(canvasSize.height) * 0.5)
+            )
+        }
+        return documentKind == .notebook ? .zero : .zero
+    }
+
+    @discardableResult
+    func insertSnippet(_ snippet: Snippet, at worldPoint: Point2D? = nil) -> Bool {
+        guard !snippet.elements.isEmpty else { return false }
+        let placed = snippet.placed(at: worldPoint ?? defaultDropPoint())
+        return commitElements(placed, name: "Insert Snippet", selectAfter: true)
+    }
+
+    @discardableResult
+    func commitElements(
+        _ newElements: [CanvasElement],
+        name: String,
+        selectAfter: Bool = false
+    ) -> Bool {
+        let live = newElements.filter { !$0.isDeleted }
+        guard !live.isEmpty else { return false }
+        let before = elements
+        elements.append(contentsOf: live)
+        rebuildSpatialState()
+        history.commit(name: name, before: before, after: elements)
+        if selectAfter {
+            selectedIDs = Set(SelectionEngine.expandToGroups(ids: live.map(\.id), elements: elements))
+        }
+        bumpRevision()
+        bumpOverlay()
+        return true
+    }
+
+    @discardableResult
+    func commitHighlighterStroke(_ stroke: StrokeElement) -> Bool {
+        if documentKind == .notebook, let controller = pdfController {
+            let snapped = controller.snappedHighlighterStrokes(
+                worldPoints: stroke.worldPoints,
+                colorHex: stroke.strokeColor,
+                width: stroke.strokeWidth,
+                opacity: stroke.opacity
+            )
+            if !snapped.isEmpty {
+                return commitElements(snapped.map { .stroke($0) }, name: "Highlight Text")
+            }
+        }
+        return commitStroke(stroke)
+    }
+
+    @discardableResult
+    func copySelectionToPasteboard() -> Bool {
+        let selected = CanvasExporter.elements(for: self, scope: .selection)
+        if selected.isEmpty {
+            if let text = selectedPDFText, !text.isEmpty {
+                UIPasteboard.general.string = text
+                return true
+            }
+            return false
+        }
+        var files: [String: ExcalidrawEmbeddedFile] = [:]
+        for element in selected {
+            if case .image(let image) = element, let file = boardFiles[image.fileId] {
+                files[image.fileId] = file
+            }
+        }
+        let payload = ClipboardPayload(
+            sourceMode: documentKind,
+            sourceIsDark: destinationIsDark,
+            elements: selected,
+            embeddedFiles: files
+        )
+        guard let data = try? payload.encoded() else { return false }
+        UIPasteboard.general.setData(data, forPasteboardType: ClipboardPayload.pasteboardType)
+        return true
+    }
+
+    @discardableResult
+    func pasteFromPasteboard(at worldPoint: Point2D? = nil) -> Bool {
+        let pasteboard = UIPasteboard.general
+        var data = pasteboard.data(forPasteboardType: ClipboardPayload.pasteboardType)
+        if data == nil, let string = pasteboard.string, string.hasPrefix(ClipboardPayload.textPrefix) {
+            let base64 = String(string.dropFirst(ClipboardPayload.textPrefix.count))
+            data = Data(base64Encoded: base64)
+        }
+        guard let data, let payload = try? ClipboardPayload.decode(from: data) else { return false }
+        let dropPoint = worldPoint ?? defaultDropPoint()
+        let result = payload.paste(
+            at: dropPoint,
+            into: documentKind,
+            destinationIsDark: destinationIsDark,
+            destinationPaperTheme: documentKind == .notebook ? paperTheme : nil
+        )
+        guard !result.elements.isEmpty else { return false }
+        for (id, file) in result.embeddedFiles {
+            boardFiles[id] = file
+        }
+        return commitElements(result.elements, name: "Paste", selectAfter: true)
+    }
+
+    @discardableResult
+    func convertSelectedHandwritingToText() async -> Bool {
+        guard !isConvertingHandwriting else { return false }
+        let strokes = selectedElements.compactMap { element -> StrokeElement? in
+            if case .stroke(let stroke) = element, !stroke.isHighlighter {
+                return stroke
+            }
+            return nil
+        }
+        guard !strokes.isEmpty else { return false }
+        isConvertingHandwriting = true
+        defer { isConvertingHandwriting = false }
+
+        let blocks = await VisionOCRIndexer.recognize(strokes: strokes)
+        let text = VisionOCRIndexer.combinedText(from: blocks)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        guard let bounds = ElementRemapper.boundingBox(of: strokes.map { .stroke($0) }) else {
+            return false
+        }
+        let color = strokes.first?.strokeColor ?? selectedColorHex
+        let fontSize = max(16, min(bounds.height * 0.72, 48))
+        let measured = TextRasterizer.measure(
+            text: text,
+            fontSize: fontSize,
+            fontFamily: textFontFamily,
+            maxWidth: max(bounds.width * 1.25, 160)
+        )
+        let textElement = TextElement(
+            id: UUID().uuidString,
+            x: bounds.minX,
+            y: bounds.minY,
+            width: max(Double(measured.width), 40),
+            height: max(Double(measured.height), fontSize),
+            strokeColor: color,
+            opacity: 1,
+            roughness: effectiveRoughness,
+            seed: UInt32.random(in: 1...UInt32.max),
+            text: text,
+            originalText: text,
+            fontSize: fontSize,
+            fontFamily: textFontFamily,
+            textAlign: .left,
+            verticalAlign: .top
+        )
+        let strokeIDs = Set(strokes.map(\.id))
+        let before = elements
+        var updated = elements.filter { !strokeIDs.contains($0.id) }
+        updated.append(.text(textElement))
+        elements = updated
+        rebuildSpatialState()
+        history.commit(name: "Convert Handwriting to Text", before: before, after: elements)
+        selectedIDs = [textElement.id]
+        bumpRevision()
+        bumpOverlay()
+        return true
+    }
+
+    // MARK: - Notebook PDF export
+
+    func exportNotebookPDFData() -> Data? {
+        guard documentKind == .notebook else { return nil }
+        let document = currentNotebookDocument()
+        var pageFiles = session?.pageEmbeddedFiles ?? [:]
+        if let pageID = currentNotebookPageID, !boardFiles.isEmpty {
+            pageFiles[pageID] = boardFiles
+        }
+        let references = session?.pdfReferences ?? [:]
+        return PDFExporter.exportNotebookPDF(
+            notebook: document,
+            packageURL: session?.url,
+            pageFiles: pageFiles,
+            pdfReferences: references
+        )
+    }
+
+    // MARK: - Search jump
+
+    func jumpToSearchHit(pageIndex: Int, worldRect: Rect2D, viewSize: CGSize) {
+        if documentKind == .notebook, notebookPages.indices.contains(pageIndex), pageIndex != currentPageIndex {
+            switchNotebookPage(to: pageIndex)
+        }
+        let width = Double(max(viewSize.width, 1))
+        let height = Double(max(viewSize.height, 1))
+        if worldRect.width > 1 || worldRect.height > 1 {
+            let paddedWidth = worldRect.width + 240
+            let paddedHeight = worldRect.height + 240
+            let fitZoom = min(width / paddedWidth, height / paddedHeight)
+            let zoom = min(max(fitZoom, 1.0), 3.0)
+            camera.setZoom(zoom, about: Point2D(x: width * 0.5, y: height * 0.5))
+            let center = worldRect.center
+            camera.offset = Point2D(
+                x: width * 0.5 - center.x * zoom,
+                y: height * 0.5 - center.y * zoom
+            )
+        } else {
+            let zoom = max(camera.zoom, 1.0)
+            let center: Point2D
+            if documentKind == .notebook, let page = currentNotebookPage {
+                center = Point2D(x: 0, y: 0)
+                _ = page
+            } else {
+                center = Point2D(x: 0, y: 0)
+            }
+            camera.setZoom(zoom, about: Point2D(x: width * 0.5, y: height * 0.5))
+            camera.offset = Point2D(x: width * 0.5 - center.x * zoom, y: height * 0.5 - center.y * zoom)
+        }
+        bumpRevision(syncDocument: false)
         bumpOverlay()
     }
 
     // MARK: - Internal bookkeeping
 
-    private func bumpRevision() {
+    private func bumpRevision(syncDocument: Bool = true) {
         revision &+= 1
+        guard syncDocument else { return }
+        guard !suppressDocumentSync,
+              interactiveSnapshot == nil,
+              transformBaseline == nil,
+              textEditing == nil
+        else { return }
+        syncCurrentDocumentToSession()
     }
 
     private func bumpOverlay() {

@@ -186,7 +186,7 @@ enum CanvasExporter {
             }
             cg.translateBy(x: CGFloat(-bounds.minX), y: CGFloat(-bounds.minY))
             for element in visible {
-                draw(element, context: cg, viewModel: viewModel, applyDark: options.applyDarkMode)
+                draw(element, context: cg, files: viewModel.boardFiles, applyDark: options.applyDarkMode)
             }
         }
         return image
@@ -254,10 +254,24 @@ enum CanvasExporter {
         )
     }
 
+    /// Draws Elements with CoreGraphics/RoughSwift/PerfectFreehand in the
+    /// current context. Shared by PNG export, Notebook thumbnail generation and
+    /// vector PDF export.
+    static func drawElements(
+        _ elements: [CanvasElement],
+        files: [String: ExcalidrawEmbeddedFile] = [:],
+        in cg: CGContext,
+        applyDark: Bool = false
+    ) {
+        for element in elements where !element.isDeleted {
+            draw(element, context: cg, files: files, applyDark: applyDark)
+        }
+    }
+
     private static func draw(
         _ element: CanvasElement,
         context cg: CGContext,
-        viewModel: CanvasViewModel,
+        files: [String: ExcalidrawEmbeddedFile],
         applyDark: Bool
     ) {
         cg.saveGState()
@@ -282,7 +296,7 @@ enum CanvasExporter {
         case .frame(let frame):
             drawFrame(frame, context: cg, applyDark: applyDark)
         case .image(let image):
-            drawImage(image, context: cg, viewModel: viewModel)
+            drawImage(image, context: cg, files: files)
         case .unknown:
             break
         }
@@ -547,8 +561,12 @@ enum CanvasExporter {
         }
     }
 
-    private static func drawImage(_ image: ImageElement, context cg: CGContext, viewModel: CanvasViewModel) {
-        guard let file = viewModel.boardFiles[image.fileId],
+    private static func drawImage(
+        _ image: ImageElement,
+        context cg: CGContext,
+        files: [String: ExcalidrawEmbeddedFile]
+    ) {
+        guard let file = files[image.fileId],
               let commaIndex = file.dataURL.firstIndex(of: ",")
         else { return }
         let base64 = String(file.dataURL[file.dataURL.index(after: commaIndex)...])

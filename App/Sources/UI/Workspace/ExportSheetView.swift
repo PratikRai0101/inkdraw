@@ -11,6 +11,7 @@ struct ExportSheetView: View {
         case png
         case svg
         case excalidraw
+        case pdf
 
         var id: String { rawValue }
         var displayName: String {
@@ -18,6 +19,7 @@ struct ExportSheetView: View {
             case .png: return "PNG"
             case .svg: return "SVG"
             case .excalidraw: return "Excalidraw"
+            case .pdf: return "PDF"
             }
         }
         var fileExtension: String {
@@ -25,8 +27,13 @@ struct ExportSheetView: View {
             case .png: return "png"
             case .svg: return "svg"
             case .excalidraw: return "excalidraw"
+            case .pdf: return "pdf"
             }
         }
+    }
+
+    private var availableFormats: [Format] {
+        viewModel.documentKind == .notebook ? Format.allCases : [.png, .svg, .excalidraw]
     }
 
     @State private var scope: CanvasExporter.Scope = .board
@@ -45,15 +52,17 @@ struct ExportSheetView: View {
         VStack(alignment: .leading, spacing: 16) {
             header
 
-            section("Scope") {
-                HStack(spacing: 6) {
-                    ForEach(CanvasExporter.Scope.allCases) { option in
-                        chipButton(
-                            title: option == .selection && !hasSelection ? "Selection (none)" : option.displayName,
-                            isSelected: scope == option,
-                            isDisabled: option == .selection && !hasSelection
-                        ) {
-                            scope = option
+            if format != .pdf {
+                section("Scope") {
+                    HStack(spacing: 6) {
+                        ForEach(CanvasExporter.Scope.allCases) { option in
+                            chipButton(
+                                title: option == .selection && !hasSelection ? "Selection (none)" : option.displayName,
+                                isSelected: scope == option,
+                                isDisabled: option == .selection && !hasSelection
+                            ) {
+                                scope = option
+                            }
                         }
                     }
                 }
@@ -61,7 +70,7 @@ struct ExportSheetView: View {
 
             section("Format") {
                 HStack(spacing: 6) {
-                    ForEach(Format.allCases) { option in
+                    ForEach(availableFormats) { option in
                         chipButton(title: option.displayName, isSelected: format == option) {
                             format = option
                         }
@@ -158,6 +167,11 @@ struct ExportSheetView: View {
         .frame(maxWidth: 460, maxHeight: 640)
         .background(MonochromeTheme.pillSurface)
         .presentationDetents([.medium, .large])
+        .onAppear {
+            if !availableFormats.contains(format) {
+                format = .png
+            }
+        }
         .sheet(item: $sharePayload) { payload in
             ShareSheet(items: payload.items)
                 .presentationDetents([.medium, .large])
@@ -166,13 +180,23 @@ struct ExportSheetView: View {
 
     // MARK: - Pieces
 
+    private var headerSubtitle: String {
+        if format == .pdf {
+            let count = viewModel.notebookPages.count
+            return "\(count) \(count == 1 ? "Page" : "Pages") · Vector PDF"
+        }
+        return scope == .board
+            ? "\(viewModel.elements.count) Elements"
+            : "\(viewModel.selectedIDs.count) selected"
+    }
+
     private var header: some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Export")
                     .font(.system(size: 18, weight: .semibold, design: .rounded))
                     .foregroundStyle(MonochromeTheme.ink)
-                Text(scope == .board ? "\(viewModel.elements.count) Elements" : "\(viewModel.selectedIDs.count) selected")
+                Text(headerSubtitle)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(MonochromeTheme.inkSecondary)
             }
@@ -263,35 +287,45 @@ struct ExportSheetView: View {
     }
 
     private func exportAndShare() {
-        let elements = CanvasExporter.elements(for: viewModel, scope: scope)
-        guard !elements.isEmpty else {
-            flashStatus("Nothing to export")
-            return
-        }
         let data: Data?
-        switch format {
-        case .png:
-            data = CanvasExporter.pngData(
-                viewModel: viewModel,
-                options: CanvasExporter.PNGExportOptions(
-                    scope: scope,
-                    scale: pngScale,
-                    background: background,
-                    applyDarkMode: applyDarkMode
+        if format == .pdf {
+            guard let pdfData = viewModel.exportNotebookPDFData() else {
+                flashStatus("Nothing to export")
+                return
+            }
+            data = pdfData
+        } else {
+            let elements = CanvasExporter.elements(for: viewModel, scope: scope)
+            guard !elements.isEmpty else {
+                flashStatus("Nothing to export")
+                return
+            }
+            switch format {
+            case .png:
+                data = CanvasExporter.pngData(
+                    viewModel: viewModel,
+                    options: CanvasExporter.PNGExportOptions(
+                        scope: scope,
+                        scale: pngScale,
+                        background: background,
+                        applyDarkMode: applyDarkMode
+                    )
                 )
-            )
-        case .svg:
-            let svg = CanvasExporter.exportSVG(
-                viewModel: viewModel,
-                settings: CanvasExporter.SVGExportSettings(
-                    scope: scope,
-                    background: background,
-                    applyDarkMode: applyDarkMode
+            case .svg:
+                let svg = CanvasExporter.exportSVG(
+                    viewModel: viewModel,
+                    settings: CanvasExporter.SVGExportSettings(
+                        scope: scope,
+                        background: background,
+                        applyDarkMode: applyDarkMode
+                    )
                 )
-            )
-            data = Data(svg.utf8)
-        case .excalidraw:
-            data = try? CanvasExporter.exportExcalidrawData(viewModel: viewModel, scope: scope)
+                data = Data(svg.utf8)
+            case .excalidraw:
+                data = try? CanvasExporter.exportExcalidrawData(viewModel: viewModel, scope: scope)
+            case .pdf:
+                data = nil
+            }
         }
         guard let data else {
             flashStatus("Export failed")

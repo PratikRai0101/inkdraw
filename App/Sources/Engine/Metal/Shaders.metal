@@ -11,7 +11,7 @@ struct CameraUniforms {
 };
 
 struct FilterUniforms {
-    float4 params;      // x: apply Excalidraw perceptual dark filter (0 or 1)
+    float4 params;      // x: Excalidraw perceptual dark filter, y: Night Reading Invert (0 or 1)
 };
 
 struct InkVertex {
@@ -86,10 +86,15 @@ static inline float3 excalidrawDarkFilter(float3 c) {
 fragment float4 inkFragmentShader(InkVaryings in [[stage_in]],
                                   constant FilterUniforms& filter [[buffer(0)]]) {
     float4 color = in.color; // premultiplied alpha
-    if (filter.params.x > 0.5) {
+    if (filter.params.x > 0.5 || filter.params.y > 0.5) {
         float alpha = color.a;
         float3 straight = alpha > 0.0001 ? color.rgb / alpha : float3(0.0);
-        straight = excalidrawDarkFilter(straight);
+        if (filter.params.x > 0.5) {
+            straight = excalidrawDarkFilter(straight);
+        }
+        if (filter.params.y > 0.5) {
+            straight = 1.0 - straight;
+        }
         color = float4(straight * alpha, alpha);
     }
     return color;
@@ -131,6 +136,9 @@ fragment float4 texturedFragmentShader(TexturedVaryings in [[stage_in]],
     if (filter.params.x > 0.5) {
         straight = excalidrawDarkFilter(straight);
     }
+    if (filter.params.y > 0.5) {
+        straight = 1.0 - straight;
+    }
     alpha *= in.color.a;
     return float4(straight * alpha, alpha);
 }
@@ -151,10 +159,15 @@ fragment float4 compositeFragmentShader(CompositeVaryings in [[stage_in]],
                                         constant FilterUniforms& filter [[buffer(0)]]) {
     constexpr sampler textureSampler(address::clamp_to_edge, filter::linear);
     float4 color = texture.sample(textureSampler, in.uv); // premultiplied
-    if (filter.params.x > 0.5) {
+    if (filter.params.x > 0.5 || filter.params.y > 0.5) {
         float alpha = color.a;
         float3 straight = alpha > 0.0001 ? color.rgb / alpha : float3(0.0);
-        straight = excalidrawDarkFilter(straight);
+        if (filter.params.x > 0.5) {
+            straight = excalidrawDarkFilter(straight);
+        }
+        if (filter.params.y > 0.5) {
+            straight = 1.0 - straight;
+        }
         color = float4(straight * alpha, alpha);
     }
     return color;
@@ -260,6 +273,10 @@ fragment float4 backgroundFragmentShader(float4 position [[position]],
         default: {
             break;
         }
+    }
+
+    if (u.params0.w > 0.5) {
+        color = 1.0 - color;
     }
 
     return float4(color, 1.0);

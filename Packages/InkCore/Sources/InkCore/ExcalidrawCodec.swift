@@ -1006,6 +1006,8 @@ public enum ExcalidrawCodec {
         let values = common.values
         var extra = decodeExtra(values)
         extra.removeValue(forKey: "fileId")
+        extra.removeValue(forKey: "naturalWidth")
+        extra.removeValue(forKey: "naturalHeight")
         if extra["status"] == .string("saved") { extra.removeValue(forKey: "status") }
         if extra["crop"] == .null { extra.removeValue(forKey: "crop") }
         if let scale = extra["scale"]?.arrayValue,

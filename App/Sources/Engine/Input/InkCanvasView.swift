@@ -7,7 +7,7 @@ import InkCore
 /// Smart Pencil-First routing, two/three-finger tap undo/redo, M2 Apple Pencil
 /// Hover, draw-and-hold shape snapping, full diagramming tools, and idle GPU
 /// frame gating.
-final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
+final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate {
 
     private enum Interaction {
         case pen(preset: PenPreset)
@@ -20,6 +20,7 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
         case selectPressed(startWorld: Point2D, startScreen: CGPoint)
         case selectMoving(startWorld: Point2D)
         case selectMarquee(startWorld: Point2D, started: Bool)
+        case pdfTextSelect(startWorld: Point2D)
         case transformResize(handle: ResizeHandle)
         case transformRotate(pivot: Point2D, startAngle: Double)
     }
@@ -31,10 +32,16 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
 
     private(set) var renderer: MetalCanvasRenderer?
     private weak var viewModel: CanvasViewModel?
+    private var isActiveTab: Bool = true
     private var displayLink: CADisplayLink?
     private var pencilInteraction: UIPencilInteraction?
     private var hoverRecognizer: UIHoverGestureRecognizer?
     private var doubleTapRecognizer: UITapGestureRecognizer?
+    private var scrollPanRecognizer: UIPanGestureRecognizer?
+    private var pinchRecognizer: UIPinchGestureRecognizer?
+    private var contextMenuInteraction: UIContextMenuInteraction?
+    private var contextMenuWorldPoint: Point2D = .zero
+    private var isSpacePressed = false
 
     // MARK: Primary interaction state (Pencil or finger)
 
@@ -134,6 +141,353 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
         ]
         addGestureRecognizer(doubleTap)
         doubleTapRecognizer = doubleTap
+
+        // Trackpad / mouse two-finger scroll pans the camera; Ctrl+scroll zooms.
+        let scrollPan = UIPanGestureRecognizer(target: self, action: #selector(handleTrackpadScroll(_:)))
+        scrollPan.allowedScrollTypesMask = .all
+        scrollPan.cancelsTouchesInView = false
+        scrollPan.delegate = self
+        addGestureRecognizer(scrollPan)
+        scrollPanRecognizer = scrollPan
+
+        // Trackpad pinch zoom (direct touch pinch is handled manually).
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinchGesture(_:)))
+        pinch.cancelsTouchesInView = false
+        pinch.delegate = self
+        addGestureRecognizer(pinch)
+        pinchRecognizer = pinch
+
+        // Right-click / long-press context menu.
+        let contextMenu = UIContextMenuInteraction(delegate: self)
+        addInteraction(contextMenu)
+        contextMenuInteraction = contextMenu
+    }
+
+    // MARK: - Responder & keyboard shortcuts
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var keyCommands: [UIKeyCommand]? {
+        [
+            keyCommand("Rectangle", "r", [], #selector(shortcutRectangle(_:))),
+            keyCommand("Diamond", "d", [], #selector(shortcutDiamond(_:))),
+            keyCommand("Ellipse", "o", [], #selector(shortcutEllipse(_:))),
+            keyCommand("Arrow", "a", [], #selector(shortcutArrow(_:))),
+            keyCommand("Line", "l", [], #selector(shortcutLine(_:))),
+            keyCommand("Pen", "p", [], #selector(shortcutPen(_:))),
+            keyCommand("Highlighter", "h", [], #selector(shortcutHighlighter(_:))),
+            keyCommand("Text", "t", [], #selector(shortcutText(_:))),
+            keyCommand("Eraser", "e", [], #selector(shortcutEraser(_:))),
+            keyCommand("Selection", "v", [], #selector(shortcutSelect(_:))),
+            keyCommand("Undo", "z", .command, #selector(shortcutUndo(_:))),
+            keyCommand("Redo", "z", [.command, .shift], #selector(shortcutRedo(_:))),
+            keyCommand("Duplicate", "d", .command, #selector(shortcutDuplicate(_:))),
+            keyCommand("Group", "g", .command, #selector(shortcutGroup(_:))),
+            keyCommand("Ungroup", "g", [.command, .shift], #selector(shortcutUngroup(_:))),
+            keyCommand("Copy", "c", .command, #selector(shortcutCopy(_:))),
+            keyCommand("Paste", "v", .command, #selector(shortcutPaste(_:))),
+            keyCommand("Search", "k", .command, #selector(shortcutSearch(_:))),
+            keyCommand("Delete", UIKeyCommand.inputDelete, [], #selector(shortcutDelete(_:))),
+        ]
+    }
+
+    private func keyCommand(
+        _ title: String,
+        _ input: String,
+        _ modifiers: UIKeyModifierFlags,
+        _ action: Selector
+    ) -> UIKeyCommand {
+        let command = UIKeyCommand(
+            title: title,
+            image: nil,
+            action: action,
+            input: input,
+            modifierFlags: modifiers,
+            propertyList: nil
+        )
+        command.wantsPriorityOverSystemBehavior = true
+        return command
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        var handled = false
+        for press in presses {
+            if press.key?.charactersIgnoringModifiers == " " {
+                isSpacePressed = true
+                handled = true
+            }
+        }
+        if !handled {
+            super.pressesBegan(presses, with: event)
+        }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        var handled = false
+        for press in presses {
+            if press.key?.charactersIgnoringModifiers == " " {
+                isSpacePressed = false
+                handled = true
+            }
+        }
+        if !handled {
+            super.pressesEnded(presses, with: event)
+        }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        var handled = false
+        for press in presses {
+            if press.key?.charactersIgnoringModifiers == " " {
+                isSpacePressed = false
+                handled = true
+            }
+        }
+        if !handled {
+            super.pressesCancelled(presses, with: event)
+        }
+    }
+
+    private var shortcutsAllowed: Bool {
+        viewModel?.textEditing == nil
+    }
+
+    @objc private func shortcutRectangle(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.selectShapeKind(.rectangle)
+    }
+
+    @objc private func shortcutDiamond(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.selectShapeKind(.diamond)
+    }
+
+    @objc private func shortcutEllipse(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.selectShapeKind(.ellipse)
+    }
+
+    @objc private func shortcutArrow(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.selectTool(.arrow)
+    }
+
+    @objc private func shortcutLine(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.selectShapeKind(.line)
+    }
+
+    @objc private func shortcutPen(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.selectPenStyle(.ballpoint)
+    }
+
+    @objc private func shortcutHighlighter(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.selectTool(.highlighter)
+    }
+
+    @objc private func shortcutText(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.selectTool(.text)
+    }
+
+    @objc private func shortcutEraser(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.selectTool(.eraser)
+    }
+
+    @objc private func shortcutSelect(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.selectTool(.select)
+    }
+
+    @objc private func shortcutUndo(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.undo()
+    }
+
+    @objc private func shortcutRedo(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.redo()
+    }
+
+    @objc private func shortcutDuplicate(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.duplicateSelection()
+    }
+
+    @objc private func shortcutGroup(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.groupSelection()
+    }
+
+    @objc private func shortcutUngroup(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.ungroupSelection()
+    }
+
+    @objc private func shortcutCopy(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        _ = viewModel.copySelectionToPasteboard()
+    }
+
+    @objc private func shortcutPaste(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        _ = viewModel.pasteFromPasteboard()
+    }
+
+    @objc private func shortcutSearch(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.onRequestGlobalSearch?()
+    }
+
+    @objc private func shortcutDelete(_ sender: Any?) {
+        guard shortcutsAllowed, let viewModel else { return }
+        viewModel.deleteSelection()
+    }
+
+    // MARK: - Trackpad & pinch gestures
+
+    @objc private func handleTrackpadScroll(_ recognizer: UIPanGestureRecognizer) {
+        guard let viewModel else { return }
+        guard directTouches.isEmpty, activePrimaryTouch == nil, !gestureActive else { return }
+        switch recognizer.state {
+        case .began:
+            renderer?.beginCameraInteraction()
+            pendingRedraw = true
+        case .changed:
+            let translation = recognizer.translation(in: self)
+            recognizer.setTranslation(.zero, in: self)
+            if recognizer.modifierFlags.contains(.control) {
+                let factor = exp(Double(-translation.y) * 0.01)
+                let location = recognizer.location(in: self)
+                viewModel.camera.zoom(
+                    by: Double(factor),
+                    about: Point2D(x: Double(location.x), y: Double(location.y))
+                )
+            } else if abs(translation.x) > 0.001 || abs(translation.y) > 0.001 {
+                viewModel.camera.pan(
+                    by: Point2D(x: Double(translation.x), y: Double(translation.y))
+                )
+            }
+            pendingRedraw = true
+        case .ended, .cancelled, .failed:
+            renderer?.endCameraInteraction()
+            pendingRedraw = true
+        default:
+            break
+        }
+    }
+
+    @objc private func handlePinchGesture(_ recognizer: UIPinchGestureRecognizer) {
+        guard let viewModel else { return }
+        // Direct two-finger pinch is handled by raw touch tracking; this
+        // recognizer covers trackpad pinch gestures (no direct touches).
+        guard directTouches.isEmpty else { return }
+        switch recognizer.state {
+        case .began:
+            renderer?.beginCameraInteraction()
+            pendingRedraw = true
+        case .changed:
+            let location = recognizer.location(in: self)
+            viewModel.camera.zoom(
+                by: Double(recognizer.scale),
+                about: Point2D(x: Double(location.x), y: Double(location.y))
+            )
+            recognizer.scale = 1
+            pendingRedraw = true
+        case .ended, .cancelled, .failed:
+            renderer?.endCameraInteraction()
+            pendingRedraw = true
+        default:
+            break
+        }
+    }
+
+    // MARK: - Context menu
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let viewModel else { return nil }
+        let world = worldPoint(from: location)
+        contextMenuWorldPoint = world
+        if let hitID = viewModel.hitTestElement(at: world, tolerance: 10), !viewModel.hasSelection {
+            viewModel.selectElement(hitID)
+        }
+        let pdfText = viewModel.pdfText(at: world)
+        let pdfLink = viewModel.pdfLink(at: world)
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, weak viewModel] _ in
+            guard let self, let viewModel else { return nil }
+            var actions: [UIMenuElement] = []
+            if viewModel.hasSelection {
+                actions.append(UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    _ = viewModel.copySelectionToPasteboard()
+                })
+                actions.append(UIAction(title: "Duplicate", image: UIImage(systemName: "plus.square.on.square")) { _ in
+                    viewModel.duplicateSelection()
+                })
+                if viewModel.canConvertSelectedHandwritingToText {
+                    actions.append(UIAction(title: "Convert Handwriting to Text", image: UIImage(systemName: "text.viewfinder")) { _ in
+                        Task { _ = await viewModel.convertSelectedHandwritingToText() }
+                    })
+                }
+                if viewModel.selectedIDs.count > 1 {
+                    actions.append(UIAction(title: "Group", image: UIImage(systemName: "square.on.square")) { _ in
+                        viewModel.groupSelection()
+                    })
+                }
+                actions.append(UIAction(title: "Ungroup", image: UIImage(systemName: "square.dashed")) { _ in
+                    viewModel.ungroupSelection()
+                })
+                actions.append(UIAction(title: viewModel.selectedElementsLocked ? "Unlock" : "Lock", image: UIImage(systemName: viewModel.selectedElementsLocked ? "lock.open" : "lock")) { _ in
+                    viewModel.toggleLockSelection()
+                })
+                actions.append(UIAction(title: "Delete", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
+                    viewModel.deleteSelection()
+                })
+            } else {
+                actions.append(UIAction(title: "Paste", image: UIImage(systemName: "doc.on.clipboard")) { _ in
+                    _ = viewModel.pasteFromPasteboard()
+                })
+                actions.append(UIAction(title: "Select All", image: UIImage(systemName: "square.dashed")) { _ in
+                    viewModel.selectAll()
+                })
+            }
+            if let pdfText, !pdfText.isEmpty {
+                actions.append(UIAction(title: "Copy PDF Text", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    self.copyPDFText(pdfText)
+                })
+            }
+            if let pdfLink {
+                let title: String
+                switch pdfLink {
+                case .page: title = "Open Link in Notebook"
+                case .url(let url): title = "Open \(url.host ?? url.absoluteString)"
+                }
+                actions.append(UIAction(title: title, image: UIImage(systemName: "link")) { _ in
+                    _ = self.activatePDFLink(pdfLink)
+                })
+            }
+            return UIMenu(title: "", children: actions)
+        }
+    }
+
+    private func copyPDFText(_ text: String) {
+        UIPasteboard.general.string = text
+    }
+
+    private func activatePDFLink(_ link: PDFLinkTarget) -> Bool {
+        guard let viewModel else { return false }
+        switch link {
+        case .page(let pdfPageIndex):
+            viewModel.openPDFPage(pdfPageIndex)
+        case .url(let url):
+            viewModel.onOpenExternalURL?(url)
+        }
+        return true
     }
 
     /// Connects the view to its main-actor view model and renderer.
@@ -150,8 +504,22 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
             self?.pendingRedraw = true
         }
         startDisplayLinkIfNeeded()
+        if isActiveTab, !isFirstResponder {
+            _ = becomeFirstResponder()
+        }
         pendingRedraw = true
         setNeedsLayout()
+    }
+
+    func setActiveTab(_ active: Bool) {
+        isActiveTab = active
+        if active {
+            if !isFirstResponder {
+                _ = becomeFirstResponder()
+            }
+        } else if isFirstResponder {
+            resignFirstResponder()
+        }
     }
 
     // MARK: - Display link & layout
@@ -160,6 +528,9 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
         super.didMoveToWindow()
         if window != nil {
             startDisplayLinkIfNeeded()
+            if isActiveTab, !isFirstResponder {
+                _ = becomeFirstResponder()
+            }
             pendingRedraw = true
             setNeedsLayout()
         } else {
@@ -170,6 +541,7 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
     override func layoutSubviews() {
         super.layoutSubviews()
         guard let viewModel else { return }
+        viewModel.updateCanvasSize(bounds.size)
         viewModel.centerCameraIfNeeded(in: bounds.size)
     }
 
@@ -346,6 +718,9 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
         guard viewModel != nil else { return }
+        if viewModel?.textEditing == nil, !isFirstResponder {
+            becomeFirstResponder()
+        }
 
         // Process Pencil first so a palm landing in the same event is rejected.
         for touch in touches where touch.type == .pencil {
@@ -465,6 +840,9 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
 
     private func shouldDirectInteract(touch: UITouch) -> Bool {
         guard let viewModel else { return false }
+        if isSpacePressed {
+            return false
+        }
         if viewModel.activeTool.isSelectionTool {
             return true
         }
@@ -801,6 +1179,9 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
         case .selectMoving(let start):
             let world = worldPoint(from: screen)
             viewModel.applyLiveTranslate(by: world - start)
+        case .pdfTextSelect(let start):
+            let world = worldPoint(from: screen)
+            viewModel.updatePDFTextSelection(from: start, to: world)
         case .selectMarquee(let start, let started):
             let world = worldPoint(from: screen)
             let distance = start.distance(to: world) * max(viewModel.camera.zoom, 0.0001)
@@ -861,7 +1242,11 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
                         strokeWidth: preset.width,
                         opacity: preset.opacity
                     )
-                    viewModel.commitStroke(stroke)
+                    if preset.style == .highlighter {
+                        viewModel.commitHighlighterStroke(stroke)
+                    } else {
+                        viewModel.commitStroke(stroke)
+                    }
                 }
             }
 
@@ -904,10 +1289,22 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
             lassoPoints.removeAll(keepingCapacity: true)
 
         case .selectPressed:
-            break
+            if !cancelled, !primaryHasMoved, !viewModel.hasSelection {
+                _ = viewModel.handleCanvasTap(at: world)
+            }
 
         case .selectMoving:
             viewModel.endTransform()
+
+        case .pdfTextSelect:
+            if cancelled {
+                viewModel.clearPDFTextSelection()
+            } else {
+                if !primaryHasMoved {
+                    _ = viewModel.activatePDFLink(at: world)
+                }
+                viewModel.endPDFTextSelection()
+            }
 
         case .selectMarquee(let start, let started):
             if cancelled {
@@ -922,6 +1319,7 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
                 viewModel.setSelection(ids, expandGroups: false)
             } else {
                 viewModel.setMarqueeRect(nil)
+                _ = viewModel.handleCanvasTap(at: world)
             }
 
         case .transformResize, .transformRotate:
@@ -951,6 +1349,8 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
             viewModel.cancelTransform()
         case .selectMarquee:
             viewModel.setMarqueeRect(nil)
+        case .pdfTextSelect:
+            viewModel.clearPDFTextSelection()
         case .lasso:
             viewModel.setLassoPath([])
             lassoPoints.removeAll()
@@ -1035,7 +1435,11 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
             interaction = .selectPressed(startWorld: world, startScreen: screen)
         } else {
             viewModel.clearSelection()
-            interaction = .selectMarquee(startWorld: world, started: false)
+            if viewModel.documentKind == .notebook, viewModel.beginPDFTextSelection(at: world) {
+                interaction = .pdfTextSelect(startWorld: world)
+            } else {
+                interaction = .selectMarquee(startWorld: world, started: false)
+            }
         }
         pendingRedraw = true
     }
@@ -1338,14 +1742,17 @@ final class InkCanvasView: MTKView, UIPencilInteractionDelegate, UIGestureRecogn
 
 struct InkCanvasRepresentable: UIViewRepresentable {
     let viewModel: CanvasViewModel
+    var isActiveTab: Bool = true
 
     func makeUIView(context: Context) -> InkCanvasView {
         let view = InkCanvasView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        view.setActiveTab(isActiveTab)
         view.attach(viewModel: viewModel)
         return view
     }
 
     func updateUIView(_ uiView: InkCanvasView, context: Context) {
+        uiView.setActiveTab(isActiveTab)
         uiView.attach(viewModel: viewModel)
     }
 }

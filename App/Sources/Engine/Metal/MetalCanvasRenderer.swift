@@ -60,6 +60,8 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
     private var overlayCapacity = 0
     private var compositeBuffer: MTLBuffer?
     private var compositeCapacity = 0
+    private var pdfTexturedBuffer: MTLBuffer?
+    private var pdfTexturedCapacity = 0
 
     init?(device: MTLDevice, viewModel: CanvasViewModel?) {
         self.device = device
@@ -220,6 +222,8 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         commandBuffer.label = "InkDraw.Frame"
 
         let darkFilter = backdrop.appliesPerceptualDarkFilter ? FilterUniforms.darkMode : FilterUniforms.disabled
+        let appliesNightInvert = backdrop.kind == .notebook && viewModel.isNightReadingInvert
+        let liveFilter = appliesNightInvert ? FilterUniforms.nightReadingInvert : darkFilter
 
         if cache.needsRerender || !cache.hasRenderableCache {
             renderCommittedScene(
@@ -253,7 +257,16 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             pixelScale: pixelScale
         )
 
-        var compositeFilter = FilterUniforms.disabled
+        encodePDFBackground(
+            encoder: encoder,
+            camera: camera,
+            viewportPoints: viewportPoints,
+            pixelScale: pixelScale
+        )
+
+        var compositeFilter = appliesNightInvert
+            ? FilterUniforms.nightReadingInvert
+            : FilterUniforms.disabled
         var cameraUniforms = CameraUniforms(
             camera: camera,
             viewportPoints: viewportPoints,
@@ -272,7 +285,7 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         )
 
         if let live = liveStroke, live.style == .highlighter, !live.points.isEmpty {
-            var filter = darkFilter
+            var filter = liveFilter
             encodeLiveStroke(
                 live,
                 encoder: encoder,
@@ -292,7 +305,7 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         )
 
         if let live = liveStroke, live.style != .highlighter, !live.points.isEmpty {
-            var filter = darkFilter
+            var filter = liveFilter
             encodeLiveStroke(
                 live,
                 encoder: encoder,
@@ -312,7 +325,7 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                     capacity: &previewCapacity,
                     encoder: encoder,
                     cameraUniforms: &cameraUniforms,
-                    filterUniforms: darkFilter
+                    filterUniforms: liveFilter
                 )
             }
         }
@@ -532,12 +545,13 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             mode = Float(Self.paperMode(for: backdrop.template))
             spacing = MonochromeTheme.templateSpacing(for: backdrop.template)
             bounded = 1
-            let width = Float(NotebookPage.defaultWidth)
-            let height = Float(NotebookPage.defaultHeight)
+            let width = Float(backdrop.pageWidth)
+            let height = Float(backdrop.pageHeight)
             pageRect = SIMD4<Float>(-width * 0.5, -height * 0.5, width, height)
         }
 
         let lineHalfWidthWorld = Float(0.8) / Float(max(camera.zoom, 0.0001))
+        let nightInvert: Float = (backdrop.kind == .notebook && (viewModel?.isNightReadingInvert ?? false)) ? 1 : 0
         var uniforms = BackgroundUniforms(
             offset: SIMD2<Float>(Float(camera.offset.x), Float(camera.offset.y)),
             viewport: SIMD2<Float>(Float(viewportPoints.width), Float(viewportPoints.height)),
@@ -545,7 +559,7 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             lineColor: palette.line,
             deskColor: palette.desk,
             pageRect: pageRect,
-            params0: SIMD4<Float>(Float(camera.zoom), pixelScale, mode, 0),
+            params0: SIMD4<Float>(Float(camera.zoom), pixelScale, mode, nightInvert),
             params1: SIMD4<Float>(Float(spacing), lineHalfWidthWorld, bounded, 0)
         )
 
@@ -566,6 +580,88 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         case .dotted: return 4
         case .cornell: return 5
         }
+    }
+
+    // MARK: - PDF page background pass
+
+    private func encodePDFBackground(
+        encoder: MTLRenderCommandEncoder,
+        camera: Camera2D,
+        viewportPoints: CGSize,
+        pixelScale: Float
+    ) {
+        guard let viewModel,
+              viewModel.documentKind == .notebook,
+              let controller = viewModel.pdfController
+        else { return }
+        let visible = camera.visibleWorldRect(
+            screenSize: Point2D(x: Double(viewportPoints.width), y: Double(viewportPoints.height))
+        )
+        let tiles = controller.tiles(
+            forZoom: camera.zoom,
+            pixelScale: Double(pixelScale),
+            visibleWorldRect: visible
+        )
+        guard !tiles.isEmpty else { return }
+
+        var vertices: [TexturedVertex] = []
+        vertices.reserveCapacity(tiles.count * 6)
+        let color = SIMD4<Float>(1, 1, 1, 1)
+        for tile in tiles {
+            let rect = tile.worldRect
+            let topLeft = SIMD2<Float>(Float(rect.minX), Float(rect.minY))
+            let topRight = SIMD2<Float>(Float(rect.maxX), Float(rect.minY))
+            let bottomLeft = SIMD2<Float>(Float(rect.minX), Float(rect.maxY))
+            let bottomRight = SIMD2<Float>(Float(rect.maxX), Float(rect.maxY))
+            vertices.append(TexturedVertex(color: color, position: topLeft, uv: SIMD2<Float>(0, 0)))
+            vertices.append(TexturedVertex(color: color, position: topRight, uv: SIMD2<Float>(1, 0)))
+            vertices.append(TexturedVertex(color: color, position: bottomLeft, uv: SIMD2<Float>(0, 1)))
+            vertices.append(TexturedVertex(color: color, position: topRight, uv: SIMD2<Float>(1, 0)))
+            vertices.append(TexturedVertex(color: color, position: bottomRight, uv: SIMD2<Float>(1, 1)))
+            vertices.append(TexturedVertex(color: color, position: bottomLeft, uv: SIMD2<Float>(0, 1)))
+        }
+        guard let buffer = uploadPDFTextured(vertices) else { return }
+
+        var cameraUniforms = CameraUniforms(
+            camera: camera,
+            viewportPoints: viewportPoints,
+            pixelScale: pixelScale
+        )
+        let nightInvert: Float = viewModel.isNightReadingInvert ? 1 : 0
+        var filter = FilterUniforms(params: SIMD4<Float>(0, nightInvert, 0, 0))
+        let stride = MemoryLayout<TexturedVertex>.stride
+
+        encoder.setRenderPipelineState(texturedPipelineRGBA)
+        encoder.setVertexBytes(
+            &cameraUniforms,
+            length: MemoryLayout<CameraUniforms>.stride,
+            index: 1
+        )
+        encoder.setFragmentBytes(
+            &filter,
+            length: MemoryLayout<FilterUniforms>.stride,
+            index: 0
+        )
+        for (index, tile) in tiles.enumerated() {
+            encoder.setVertexBuffer(buffer, offset: index * 6 * stride, index: 0)
+            encoder.setFragmentTexture(tile.texture, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+        }
+    }
+
+    private func uploadPDFTextured(_ vertices: [TexturedVertex]) -> MTLBuffer? {
+        let byteCount = vertices.count * MemoryLayout<TexturedVertex>.stride
+        if pdfTexturedBuffer == nil || pdfTexturedCapacity < byteCount {
+            let newCapacity = max(byteCount, 4096)
+            pdfTexturedBuffer = device.makeBuffer(length: newCapacity, options: .storageModeShared)
+            pdfTexturedCapacity = newCapacity
+        }
+        guard let buffer = pdfTexturedBuffer else { return nil }
+        vertices.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            memcpy(buffer.contents(), baseAddress, byteCount)
+        }
+        return buffer
     }
 
     // MARK: - Cached layer compositing
